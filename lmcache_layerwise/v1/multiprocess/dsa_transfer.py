@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 import ctypes
+import itertools
 import os
 import threading
 import time
@@ -18,6 +19,7 @@ import traceback
 import torch
 
 # First Party
+from lmcache import torch_dev
 from lmcache.logging import init_logger
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer import recalculate_blocks_to_skip
@@ -45,6 +47,7 @@ _ENV_DSA_BAR1_FLUSH = "LMCACHE_LAYERWISE_DSA_BAR1_FLUSH"
 _ENV_DSA_H2D_CROSSOVER_KB = "LMCACHE_LAYERWISE_DSA_H2D_CROSSOVER_KB"
 _ENV_DSA_D2H_CROSSOVER_KB = "LMCACHE_LAYERWISE_DSA_D2H_CROSSOVER_KB"
 _ENV_DSA_PIN_AFFINITY_THREADS = "LMCACHE_LAYERWISE_DSA_PIN_AFFINITY_THREADS"
+_ENV_DSA_PRIORITY_QUEUE = "LMCACHE_LAYERWISE_DSA_PRIORITY_QUEUE"
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -114,11 +117,18 @@ class DsaConfig:
     h2d_crossover_kb: int = 0
     d2h_crossover_kb: int = 0
     pin_affinity_threads: bool = False
+    priority_queue: bool = False
 
 
 def parse_dsa_config(config: Mapping[str, Any]) -> DsaConfig:
+    enable = _read_bool_option(config, "dsa_enable", _ENV_DSA_ENABLE, False)
+    priority_queue = _read_bool_option(
+        config, "dsa_priority_queue", _ENV_DSA_PRIORITY_QUEUE, False
+    )
+    if priority_queue and not enable:
+        raise ValueError("dsa_priority_queue requires dsa_enable=True")
     return DsaConfig(
-        enable=_read_bool_option(config, "dsa_enable", _ENV_DSA_ENABLE, False),
+        enable=enable,
         gdrdrv_dev=_read_str_option(
             config, "gdrdrv_dev", _ENV_GDRDRV_DEV, "/dev/gdrdrv_xproc"
         ),
@@ -138,6 +148,7 @@ def parse_dsa_config(config: Mapping[str, Any]) -> DsaConfig:
             _ENV_DSA_PIN_AFFINITY_THREADS,
             False,
         ),
+        priority_queue=priority_queue,
     )
 
 
@@ -152,6 +163,8 @@ class DsaLayerBatch:
     batch_group_indices: list[int]
     batch_local_layers: list[int]
     reg_layer_indices: list[int]
+    depths: tuple[int, ...] = ()
+    min_depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -163,6 +176,186 @@ class DsaObjectGroupPlan:
     geometries: list[Any]
     batches: list[DsaLayerBatch]
     min_block_bytes: int
+
+
+@dataclass(frozen=True)
+class PreparedDsaObjectGroup:
+    plan: DsaObjectGroupPlan
+    chunk_host_ptrs: list[int]
+    chunk_nbytes: list[int]
+    chunk_indices: list[int]
+    group_block_ids: list[list[int]]
+    chunk_skip_blocks: list[list[int]]
+    bar1_flush: bool
+    wq_name: str
+
+
+@dataclass(frozen=True)
+class _EventGateItem:
+    job: Any
+    bundle_id: int
+    is_h2d: bool
+    producer_event: object
+    on_ready: Callable[[Any, bool], None]
+    on_cancel: Callable[[Any], None]
+
+
+class DsaEventGate:
+    """Non-blocking CUDA producer-event waiter feeding a DsaPriorityQueue."""
+
+    _H2D_POLL_S = 0.0001
+    _D2H_POLL_S = 0.0005
+
+    def __init__(
+        self,
+        device: Any,
+        event_backend: Any,
+        *,
+        name: str = "dsa-event-gate",
+    ) -> None:
+        self._device = device
+        self._event_backend = event_backend
+        self._cond = threading.Condition()
+        self._entries: list[_EventGateItem] = []
+        self._promoted_bundles: set[int] = set()
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name=name, daemon=True
+        )
+        self._thread.start()
+
+    def enqueue(
+        self,
+        *,
+        job: Any,
+        bundle_id: int,
+        is_h2d: bool,
+        producer_event: object,
+        on_ready: Callable[[Any, bool], None],
+        on_cancel: Callable[[Any], None],
+    ) -> None:
+        item = _EventGateItem(
+            job=job,
+            bundle_id=bundle_id,
+            is_h2d=is_h2d,
+            producer_event=producer_event,
+            on_ready=on_ready,
+            on_cancel=on_cancel,
+        )
+        with self._cond:
+            if self._closed:
+                closed_now = True
+            else:
+                closed_now = False
+                self._entries.append(item)
+                self._cond.notify()
+        if closed_now:
+            item.on_cancel(item.job)
+
+    def mark_promoted(self, bundle_ids: Sequence[int]) -> int:
+        marked = 0
+        if not bundle_ids:
+            return marked
+        target_ids = set(bundle_ids)
+        with self._cond:
+            for item in self._entries:
+                if item.bundle_id in target_ids:
+                    self._promoted_bundles.add(item.bundle_id)
+                    marked += 1
+        return marked
+
+    def close(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join()
+
+    def _run(self) -> None:
+        cancelled: list[_EventGateItem] = []
+        while True:
+            with self._cond:
+                while not self._closed and not self._entries:
+                    self._cond.wait()
+                if self._closed:
+                    cancelled = list(self._entries)
+                    self._entries.clear()
+                    self._promoted_bundles.clear()
+                    break
+                snapshot = list(self._entries)
+
+            ready_items: list[_EventGateItem] = []
+            failed_items: list[_EventGateItem] = []
+            with torch_dev.device(self._device):
+                for item in snapshot:
+                    try:
+                        done = bool(
+                            self._event_backend.query_event(item.producer_event)
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to query producer_event for bundle %d",
+                            item.bundle_id,
+                        )
+                        failed_items.append(item)
+                        continue
+                    if done:
+                        ready_items.append(item)
+
+            if ready_items or failed_items:
+                done_ids = set()
+                for item in ready_items:
+                    done_ids.add(id(item))
+                for item in failed_items:
+                    done_ids.add(id(item))
+                promoted_by_item: dict[int, bool] = {}
+                with self._cond:
+                    kept: list[_EventGateItem] = []
+                    for item in self._entries:
+                        if id(item) in done_ids:
+                            promoted_by_item[id(item)] = (
+                                item.bundle_id in self._promoted_bundles
+                            )
+                            self._promoted_bundles.discard(item.bundle_id)
+                        else:
+                            kept.append(item)
+                    self._entries = kept
+
+                for item in failed_items:
+                    try:
+                        item.on_cancel(item.job)
+                    except Exception:
+                        logger.exception("Error cancelling gated DSA job")
+
+                for item in ready_items:
+                    promoted = promoted_by_item.get(id(item), False)
+                    try:
+                        item.on_ready(item.job, promoted)
+                    except Exception:
+                        logger.exception("Error dispatching gated DSA job")
+                        try:
+                            item.on_cancel(item.job)
+                        except Exception:
+                            logger.exception("Error cancelling failed DSA job")
+                continue
+
+            has_h2d = False
+            for item in snapshot:
+                if item.is_h2d:
+                    has_h2d = True
+                    break
+            poll_s = self._H2D_POLL_S if has_h2d else self._D2H_POLL_S
+            with self._cond:
+                if not self._closed and len(self._entries) == len(snapshot):
+                    self._cond.wait(poll_s)
+
+        for item in cancelled:
+            try:
+                item.on_cancel(item.job)
+            except Exception:
+                logger.exception("Error cancelling DSA job during gate close")
 
 
 class DsaBackend:
@@ -194,8 +387,47 @@ class DsaBackend:
         self.logged_first_d2h = False
         self.logged_first_h2d = False
         self.active = True
+        self.priority_queue: Any = None
+        self.event_gate: DsaEventGate | None = None
+        self.notifier_thread: threading.Thread | None = None
+        self.tasks_lock = threading.Lock()
+        self.pending_tasks: dict[int, Any] = {}
+        self._task_id_counter = itertools.count(1)
         self._release_wq = release_wq
         self._closed = False
+
+    def next_task_ids(self, count: int) -> list[int]:
+        ids: list[int] = []
+        with self.tasks_lock:
+            for _ in range(count):
+                ids.append(next(self._task_id_counter))
+        return ids
+
+    def register_pending_tasks(self, entries: Sequence[tuple[int, Any]]) -> None:
+        with self.tasks_lock:
+            for task_id, ref in entries:
+                self.pending_tasks[task_id] = ref
+
+    def pop_pending_task(self, task_id: int) -> Any:
+        with self.tasks_lock:
+            return self.pending_tasks.pop(task_id, None)
+
+    def stop_priority_runtime(self) -> None:
+        gate = self.event_gate
+        self.event_gate = None
+        if gate is not None:
+            gate.close()
+
+        pq = self.priority_queue
+        self.priority_queue = None
+        if pq is not None:
+            pq.shutdown()
+
+        notifier = self.notifier_thread
+        self.notifier_thread = None
+        if notifier is not None and notifier.is_alive():
+            if notifier is not threading.current_thread():
+                notifier.join()
 
     def close_resources_locked(self) -> tuple[str, Callable[[str], None]] | None:
         if self._closed:
@@ -203,6 +435,8 @@ class DsaBackend:
         self.active = False
         self._closed = True
         self.group_plans.clear()
+        with self.tasks_lock:
+            self.pending_tasks.clear()
         if self.queue_ctx is not None:
             self.queue_ctx.close()
             self.queue_ctx = None
@@ -514,6 +748,7 @@ def server_attach_dsa_bar(
     fd_server: DsaFdChannelServer,
     wq_manager: DsaWqManager,
     dsa_config: DsaConfig,
+    on_backend_created: Callable[[DsaBackend], None] | None = None,
 ) -> protocol.RegisterDsaBarResponse:
     if (
         not request.export_ids
@@ -578,16 +813,19 @@ def server_attach_dsa_bar(
     )
     if dsa_config.pin_affinity_threads:
         _pin_current_affinity_thread(backend, device_index)
+    if on_backend_created is not None:
+        on_backend_created(backend)
     cache_context.attach_dsa_backend(backend)
     logger.info(
         "Attached DSA BAR1 backend for instance %d (cuda:%d, wq=%s, "
-        "%d alloc(s), %d layer(s), pin_affinity_threads=%s)",
+        "%d alloc(s), %d layer(s), pin_affinity_threads=%s, priority_queue=%s)",
         request.instance_id,
         device_index,
         wq_name,
         len(allocations),
         len(layer_bar_addrs),
         dsa_config.pin_affinity_threads,
+        dsa_config.priority_queue,
     )
     return protocol.RegisterDsaBarResponse(
         enabled=True,
@@ -754,11 +992,14 @@ def build_dsa_object_group_plan(
             batch_group_indices.append(kg_pos)
             batch_local_layers.append(local_idx)
             reg_layer_indices.append(reg_indices_by_kg[kg_pos][local_idx])
+        sorted_batch_depths = tuple(sorted(seen_depths))
         batches.append(
             DsaLayerBatch(
                 batch_group_indices=batch_group_indices,
                 batch_local_layers=batch_local_layers,
                 reg_layer_indices=reg_layer_indices,
+                depths=sorted_batch_depths,
+                min_depth=sorted_batch_depths[0],
             )
         )
         batch_start = batch_end
@@ -856,6 +1097,89 @@ def _synchronize_producer_event(cache_context: Any) -> float:
     event_backend = get_event_ipc_backend(cache_context.device)
     event_backend.synchronize_event(producer_event, cache_context.device)
     return time.monotonic() - t0
+
+
+def should_fallback_to_cuda_for_groups(
+    cache_context: Any,
+    backend: DsaBackend,
+    object_group_ids: Sequence[int],
+    is_h2d: bool,
+) -> bool:
+    with cache_context.dsa_lock:
+        if (
+            cache_context.dsa_closed
+            or cache_context.dsa_backend is not backend
+            or not backend.active
+        ):
+            raise RuntimeError("GPULayerwiseCacheContext was closed during DSA check")
+        for obj_group_id in object_group_ids:
+            plan = backend.group_plans.get(obj_group_id)
+            if plan is None:
+                plan = build_dsa_object_group_plan(cache_context, obj_group_id, backend)
+                backend.group_plans[obj_group_id] = plan
+            if _should_use_crossover_fallback(plan, backend.config, is_h2d):
+                return True
+    return False
+
+
+def prepare_dsa_object_group_transfer(
+    cache_context: Any,
+    backend: DsaBackend,
+    memory_objs: Sequence[MemoryObj | None],
+    *,
+    object_group_id: int,
+    skip_first_n_tokens: int,
+    is_h2d: bool,
+    block_ids_host: Sequence[Sequence[int]],
+) -> PreparedDsaObjectGroup | None:
+    with cache_context.dsa_lock:
+        if (
+            cache_context.dsa_closed
+            or cache_context.dsa_backend is not backend
+            or not backend.active
+        ):
+            raise RuntimeError("GPULayerwiseCacheContext was closed during DSA prepare")
+        if backend.config.pin_affinity_threads:
+            _pin_current_affinity_thread(backend, int(cache_context.device.index))
+        plan = backend.group_plans.get(object_group_id)
+        if plan is None:
+            plan = build_dsa_object_group_plan(cache_context, object_group_id, backend)
+            backend.group_plans[object_group_id] = plan
+        if _should_use_crossover_fallback(plan, backend.config, is_h2d):
+            return None
+        bar1_flush = backend.config.bar1_flush
+        wq_name = backend.wq_name
+
+    if not block_ids_host:
+        dsa_fail_fast(
+            f"Intel DSA transfer requires non-empty block_ids_host "
+            f"(object_group_id={object_group_id}, is_h2d={is_h2d})"
+        )
+
+    group_block_ids: list[list[int]] = []
+    for kg_id in plan.kernel_group_ids:
+        if kg_id >= len(block_ids_host):
+            dsa_fail_fast(
+                f"block_ids_host length {len(block_ids_host)} missing kernel "
+                f"group {kg_id}"
+            )
+        group_block_ids.append(list(block_ids_host[kg_id]))
+
+    chunk_host_ptrs, chunk_nbytes, chunk_indices, chunk_skip_blocks = (
+        _collect_transfer_chunks(
+            cache_context, plan, memory_objs, skip_first_n_tokens, is_h2d
+        )
+    )
+    return PreparedDsaObjectGroup(
+        plan=plan,
+        chunk_host_ptrs=chunk_host_ptrs,
+        chunk_nbytes=chunk_nbytes,
+        chunk_indices=chunk_indices,
+        group_block_ids=group_block_ids,
+        chunk_skip_blocks=chunk_skip_blocks,
+        bar1_flush=bar1_flush,
+        wq_name=wq_name,
+    )
 
 
 def execute_dsa_object_group_transfer(

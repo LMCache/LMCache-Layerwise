@@ -24,14 +24,19 @@ from lmcache_layerwise.integration.vllm.vllm_multi_process_adapter import (
 
 
 class _Future(mod.LayerwiseRetrieveFuture):
-    def __init__(self, timeout_at=None, *, succeeded=True):
+    def __init__(self, timeout_at=None, *, succeeded=True, call_id=None):
         self.waited = []
         self.drained = False
         self._timeout_at = timeout_at
         self._succeeded = succeeded
+        self._call_id = call_id
         self.ready_layers: set[int] = set()
         self.completed = False
         self.result_calls = 0
+
+    @property
+    def call_id(self):
+        return self._call_id
 
     def wait_for_layer(self, layer):
         if layer == self._timeout_at:
@@ -441,6 +446,41 @@ def test_active_promoted_timeout_and_unhealthy_drain(monkeypatch):
     assert stores == {"stalled"}
     assert adapter._pending_early_map() == {}
     assert adapter._draining_promoted_map() == {}
+
+
+def test_adapter_forwards_priority_layers_and_promotes_bundles(monkeypatch):
+    adapter = _adapter_with_poll_state()
+    promoted: list[list[int]] = []
+    seen_layers: list[int] = []
+
+    monkeypatch.setattr(
+        adapter.transfer_ctx,
+        "promote_bundles",
+        lambda call_ids: promoted.append(list(call_ids)),
+    )
+
+    futures_by_id = {
+        "sync-r": _Future(call_id=10),
+        "early-r": _Future(call_id=11),
+        "waitall-r": _Future(call_id=12),
+    }
+
+    def fake_submit(self, request_id, op, event, cache_salt="", request_configs=None):
+        seen_layers.append(getattr(self.transfer_ctx._tls, "async_load_layers", 0))
+        self.retrieve_futures[request_id] = (futures_by_id[request_id], [1])
+
+    monkeypatch.setattr(LMCacheMPWorkerAdapter, "submit_retrieve_request", fake_submit)
+
+    adapter.submit_retrieve_request("sync-r", None, None)
+    adapter.submit_async_retrieve_request("early-r", None, None, async_load_layers=1)
+    adapter.submit_async_retrieve_request("waitall-r", None, None, async_load_layers=-1)
+    assert seen_layers == [0, 1, -1]
+    assert getattr(adapter.transfer_ctx._tls, "async_load_layers", 0) == 0
+
+    futures_by_id["early-r"].ready_layers.add(0)
+    assert adapter.get_finished(set()) == (set(), {"early-r"})
+    assert adapter.activate_promoted_requests({"early-r"}) == ["early-r"]
+    assert promoted == [[11]]
 
 
 def test_debug_logs_the_kv_cache_layout(monkeypatch):

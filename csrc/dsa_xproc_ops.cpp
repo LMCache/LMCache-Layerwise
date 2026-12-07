@@ -1,22 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fcntl.h>
 #include <linux/idxd.h>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <pthread.h>
+#include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 #include <x86intrin.h>
 
@@ -28,6 +37,12 @@
 namespace py = pybind11;
 
 namespace {
+
+constexpr int kDsaPriorityP0 = 0;
+constexpr int kDsaPriorityP1 = 1;
+constexpr int kDsaPriorityP2 = 2;
+constexpr int kDsaPriorityP3 = 3;
+constexpr int kDsaNumPriorities = 4;
 
 constexpr uint64_t kGpuPageShift = 16;
 constexpr uint64_t kGpuPageSize = 1ULL << kGpuPageShift;
@@ -1129,6 +1144,409 @@ build_descriptors_dry_run(
     return {std::move(dsts), std::move(srcs), std::move(sizes)};
 }
 
+uint64_t monotonic_ns() {
+    struct timespec ts {};
+    DSA_XPROC_CHECK(
+        ::clock_gettime(CLOCK_MONOTONIC, &ts) == 0,
+        "clock_gettime(CLOCK_MONOTONIC) failed");
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+struct DsaBatchPayload {
+    std::vector<std::shared_ptr<DsaGroupGeometry>> groups;
+    std::vector<uint64_t> chunk_host_ptrs;
+    std::vector<uint64_t> chunk_nbytes;
+    std::vector<int64_t> chunk_indices;
+    std::vector<std::vector<int64_t>> group_block_ids;
+    std::vector<std::vector<int64_t>> chunk_skip_blocks;
+    bool is_h2d = true;
+    bool bar1_flush = true;
+};
+
+struct DsaBatchTask {
+    uint64_t task_id = 0;
+    uint64_t bundle_id = 0;
+    int64_t sort_key = -1;
+    std::shared_ptr<DsaBatchPayload> payload;
+    std::vector<int> entry_group_indices;
+    std::vector<int> entry_local_layers;
+};
+
+struct DsaCompletedTask {
+    uint64_t task_id = 0;
+    uint64_t desc_count = 0;
+    uint64_t elapsed_ns = 0;
+    bool cancelled = false;
+};
+
+class DsaPriorityQueue {
+public:
+    static std::shared_ptr<DsaPriorityQueue> create(
+        std::shared_ptr<DsaQueueContext> queue_ctx,
+        const std::string& name) {
+        if (queue_ctx == nullptr) {
+            throw std::invalid_argument("queue_ctx must not be null");
+        }
+        auto pq = std::shared_ptr<DsaPriorityQueue>(
+            new DsaPriorityQueue(std::move(queue_ctx), name, false));
+        pq->start();
+        return pq;
+    }
+
+    static std::shared_ptr<DsaPriorityQueue> create_cpu_test(
+        const std::string& name,
+        bool simulate_copy) {
+        auto pq = std::shared_ptr<DsaPriorityQueue>(
+            new DsaPriorityQueue(nullptr, name, simulate_copy));
+        pq->start();
+        return pq;
+    }
+
+    DsaPriorityQueue(const DsaPriorityQueue&) = delete;
+    DsaPriorityQueue& operator=(const DsaPriorityQueue&) = delete;
+    DsaPriorityQueue(DsaPriorityQueue&&) = delete;
+    DsaPriorityQueue& operator=(DsaPriorityQueue&&) = delete;
+
+    ~DsaPriorityQueue() { shutdown(); }
+
+    void submit_batches(
+        const std::vector<std::shared_ptr<DsaGroupGeometry>>& groups,
+        const std::vector<uint64_t>& chunk_host_ptrs,
+        const std::vector<uint64_t>& chunk_nbytes,
+        const std::vector<int64_t>& chunk_indices,
+        const std::vector<std::vector<int64_t>>& group_block_ids,
+        const std::vector<std::vector<int64_t>>& chunk_skip_blocks,
+        bool is_h2d,
+        bool bar1_flush,
+        uint64_t bundle_id,
+        const std::vector<uint64_t>& task_ids,
+        const std::vector<int>& priorities,
+        const std::vector<int64_t>& sort_keys,
+        const std::vector<std::vector<int>>& batch_group_indices,
+        const std::vector<std::vector<int>>& batch_local_layers,
+        bool sort_p0) {
+        const size_t n = task_ids.size();
+        if (priorities.size() != n || sort_keys.size() != n ||
+            batch_group_indices.size() != n || batch_local_layers.size() != n) {
+            throw std::invalid_argument(
+                "submit_batches task array lengths must match");
+        }
+        for (size_t g = 0; g < groups.size(); ++g) {
+            if (groups[g] == nullptr) {
+                throw std::invalid_argument("groups must not contain null");
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            check_priority(priorities[i]);
+        }
+        if (n == 0) {
+            return;
+        }
+
+        auto payload = std::make_shared<DsaBatchPayload>();
+        payload->groups = groups;
+        payload->chunk_host_ptrs = chunk_host_ptrs;
+        payload->chunk_nbytes = chunk_nbytes;
+        payload->chunk_indices = chunk_indices;
+        payload->group_block_ids = group_block_ids;
+        payload->chunk_skip_blocks = chunk_skip_blocks;
+        payload->is_h2d = is_h2d;
+        payload->bar1_flush = bar1_flush;
+
+        std::vector<DsaBatchTask> items;
+        items.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            DsaBatchTask task;
+            task.task_id = task_ids[i];
+            task.bundle_id = bundle_id;
+            task.sort_key = sort_keys[i];
+            task.payload = payload;
+            task.entry_group_indices = batch_group_indices[i];
+            task.entry_local_layers = batch_local_layers[i];
+            items.push_back(std::move(task));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || stopped_) {
+                throw std::runtime_error(
+                    "DsaPriorityQueue submit rejected: queue is stopped");
+            }
+            for (size_t i = 0; i < n; ++i) {
+                tasks_[static_cast<size_t>(priorities[i])].push_back(
+                    std::move(items[i]));
+            }
+            if (sort_p0 && !tasks_[kDsaPriorityP0].empty()) {
+                sort_level_locked(kDsaPriorityP0);
+            }
+        }
+        cv_.notify_one();
+    }
+
+    size_t promote_bundles(
+        const std::vector<uint64_t>& bundle_ids,
+        int target_priority,
+        bool sort_target) {
+        check_priority(target_priority);
+        if (bundle_ids.empty()) {
+            return 0;
+        }
+        std::unordered_set<uint64_t> target_set(
+            bundle_ids.begin(), bundle_ids.end());
+
+        size_t moved = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& dst_level = tasks_[static_cast<size_t>(target_priority)];
+            for (int level = target_priority + 1; level < kDsaNumPriorities;
+                 ++level) {
+                auto& src_level = tasks_[static_cast<size_t>(level)];
+                if (src_level.empty()) {
+                    continue;
+                }
+                std::deque<DsaBatchTask> kept;
+                for (DsaBatchTask& task : src_level) {
+                    if (task.bundle_id != 0 &&
+                        target_set.find(task.bundle_id) != target_set.end()) {
+                        dst_level.push_back(std::move(task));
+                        ++moved;
+                    } else {
+                        kept.push_back(std::move(task));
+                    }
+                }
+                src_level.swap(kept);
+            }
+            if (sort_target && !dst_level.empty()) {
+                sort_level_locked(target_priority);
+            }
+        }
+        if (moved > 0) {
+            cv_.notify_one();
+        }
+        return moved;
+    }
+
+    void sort_priority_level(int priority) {
+        check_priority(priority);
+        std::lock_guard<std::mutex> lock(mutex_);
+        sort_level_locked(priority);
+    }
+
+    std::vector<std::tuple<uint64_t, uint64_t, uint64_t, bool>>
+    pop_completed_batch(size_t max_items) {
+        if (max_items == 0) {
+            max_items = 1;
+        }
+        std::vector<std::tuple<uint64_t, uint64_t, uint64_t, bool>> out;
+        std::unique_lock<std::mutex> lock(completed_mutex_);
+        completed_cv_.wait(lock, [this]() {
+            return !completed_.empty() || completed_stopped_;
+        });
+        while (!completed_.empty() && out.size() < max_items) {
+            const DsaCompletedTask& done = completed_.front();
+            out.emplace_back(
+                done.task_id, done.desc_count, done.elapsed_ns, done.cancelled);
+            completed_.pop_front();
+        }
+        return out;
+    }
+
+    void set_paused(bool paused) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            paused_ = paused;
+        }
+        if (!paused) {
+            cv_.notify_one();
+        }
+    }
+
+    std::array<size_t, kDsaNumPriorities> queue_depths() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::array<size_t, kDsaNumPriorities> depths {};
+        for (size_t i = 0; i < static_cast<size_t>(kDsaNumPriorities); ++i) {
+            depths[i] = tasks_[i].size();
+        }
+        return depths;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopped_) {
+                return;
+            }
+            stopping_ = true;
+            paused_ = false;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+        }
+    }
+
+private:
+    DsaPriorityQueue(
+        std::shared_ptr<DsaQueueContext> queue_ctx,
+        std::string name,
+        bool simulate_cpu_copy)
+        : queue_ctx_(std::move(queue_ctx)),
+          name_(std::move(name)),
+          simulate_cpu_copy_(simulate_cpu_copy) {}
+
+    static void check_priority(int priority) {
+        if (priority < 0 || priority >= kDsaNumPriorities) {
+            throw std::invalid_argument(
+                "DsaPriorityQueue priority must be in [0, 3]");
+        }
+    }
+
+    bool has_work_locked() const {
+        for (size_t i = 0; i < static_cast<size_t>(kDsaNumPriorities); ++i) {
+            if (!tasks_[i].empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void sort_level_locked(int priority) {
+        auto& q = tasks_[static_cast<size_t>(priority)];
+        std::stable_sort(
+            q.begin(),
+            q.end(),
+            [](const DsaBatchTask& a, const DsaBatchTask& b) {
+                return a.sort_key < b.sort_key;
+            });
+    }
+
+    void start() {
+        worker_ = std::thread([this]() {
+            std::string short_name = name_.substr(0, 15);
+            if (!short_name.empty()) {
+                ::pthread_setname_np(::pthread_self(), short_name.c_str());
+            }
+            worker_loop();
+        });
+    }
+
+    void worker_loop() {
+        for (;;) {
+            DsaBatchTask task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() {
+                    return stopping_ || (!paused_ && has_work_locked());
+                });
+                if (stopping_) {
+                    std::vector<DsaCompletedTask> cancelled;
+                    for (size_t lvl = 0;
+                         lvl < static_cast<size_t>(kDsaNumPriorities);
+                         ++lvl) {
+                        while (!tasks_[lvl].empty()) {
+                            DsaCompletedTask done;
+                            done.task_id = tasks_[lvl].front().task_id;
+                            done.cancelled = true;
+                            cancelled.push_back(done);
+                            tasks_[lvl].pop_front();
+                        }
+                    }
+                    lock.unlock();
+                    {
+                        std::lock_guard<std::mutex> clock(completed_mutex_);
+                        for (const auto& done : cancelled) {
+                            completed_.push_back(done);
+                        }
+                        completed_stopped_ = true;
+                    }
+                    completed_cv_.notify_all();
+                    return;
+                }
+                for (size_t lvl = 0;
+                     lvl < static_cast<size_t>(kDsaNumPriorities);
+                     ++lvl) {
+                    if (!tasks_[lvl].empty()) {
+                        task = std::move(tasks_[lvl].front());
+                        tasks_[lvl].pop_front();
+                        break;
+                    }
+                }
+            }
+            execute_task(task);
+        }
+    }
+
+    void execute_task(const DsaBatchTask& task) {
+        const uint64_t t0 = monotonic_ns();
+        const DsaBatchPayload& p = *task.payload;
+        append_descriptors_for_entries(
+            p.groups,
+            task.entry_group_indices,
+            task.entry_local_layers,
+            p.chunk_host_ptrs,
+            p.chunk_nbytes,
+            p.chunk_indices,
+            p.group_block_ids,
+            p.chunk_skip_blocks,
+            p.is_h2d,
+            worker_dsts_,
+            worker_srcs_,
+            worker_sizes_);
+
+        const size_t desc_count = worker_sizes_.size();
+        if (queue_ctx_ != nullptr) {
+            queue_ctx_->submit_and_wait(
+                worker_dsts_.data(),
+                worker_srcs_.data(),
+                worker_sizes_.data(),
+                desc_count,
+                p.is_h2d && p.bar1_flush);
+        } else if (simulate_cpu_copy_) {
+            for (size_t i = 0; i < desc_count; ++i) {
+                std::memmove(
+                    reinterpret_cast<void*>(worker_dsts_[i]),
+                    reinterpret_cast<const void*>(worker_srcs_[i]),
+                    worker_sizes_[i]);
+            }
+        }
+        const uint64_t elapsed_ns = monotonic_ns() - t0;
+
+        DsaCompletedTask done;
+        done.task_id = task.task_id;
+        done.desc_count = static_cast<uint64_t>(desc_count);
+        done.elapsed_ns = elapsed_ns;
+        done.cancelled = false;
+        {
+            std::lock_guard<std::mutex> clock(completed_mutex_);
+            completed_.push_back(done);
+        }
+        completed_cv_.notify_one();
+    }
+
+    std::shared_ptr<DsaQueueContext> queue_ctx_;
+    std::string name_;
+    bool simulate_cpu_copy_ = false;
+    std::thread worker_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::array<std::deque<DsaBatchTask>, kDsaNumPriorities> tasks_;
+    bool paused_ = false;
+    bool stopping_ = false;
+    bool stopped_ = false;
+    std::mutex completed_mutex_;
+    std::condition_variable completed_cv_;
+    std::deque<DsaCompletedTask> completed_;
+    bool completed_stopped_ = false;
+    std::vector<uint64_t> worker_dsts_;
+    std::vector<uint64_t> worker_srcs_;
+    std::vector<size_t> worker_sizes_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(_dsa, m) {
@@ -1266,6 +1684,66 @@ PYBIND11_MODULE(_dsa, m) {
         py::arg("sizes"),
         py::arg("bar1_flush") = false,
         py::call_guard<py::gil_scoped_release>());
+
+    m.attr("PRIORITY_P0") = py::int_(kDsaPriorityP0);
+    m.attr("PRIORITY_P1") = py::int_(kDsaPriorityP1);
+    m.attr("PRIORITY_P2") = py::int_(kDsaPriorityP2);
+    m.attr("PRIORITY_P3") = py::int_(kDsaPriorityP3);
+
+    py::class_<DsaPriorityQueue, std::shared_ptr<DsaPriorityQueue>>(
+        m, "DsaPriorityQueue")
+        .def_static(
+            "create",
+            &DsaPriorityQueue::create,
+            py::arg("queue_ctx"),
+            py::arg("name") = "dsa-pq")
+        .def_static(
+            "create_cpu_test",
+            &DsaPriorityQueue::create_cpu_test,
+            py::arg("name") = "dsa-pq-test",
+            py::arg("simulate_copy") = false)
+        .def(
+            "submit_batches",
+            &DsaPriorityQueue::submit_batches,
+            py::arg("groups"),
+            py::arg("chunk_host_ptrs"),
+            py::arg("chunk_nbytes"),
+            py::arg("chunk_indices"),
+            py::arg("group_block_ids"),
+            py::arg("chunk_skip_blocks"),
+            py::arg("is_h2d"),
+            py::arg("bar1_flush"),
+            py::arg("bundle_id"),
+            py::arg("task_ids"),
+            py::arg("priorities"),
+            py::arg("sort_keys"),
+            py::arg("batch_group_indices"),
+            py::arg("batch_local_layers"),
+            py::arg("sort_p0") = false,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "promote_bundles",
+            &DsaPriorityQueue::promote_bundles,
+            py::arg("bundle_ids"),
+            py::arg("target_priority") = kDsaPriorityP0,
+            py::arg("sort_target") = true,
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "sort_priority_level",
+            &DsaPriorityQueue::sort_priority_level,
+            py::arg("priority"),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "pop_completed_batch",
+            &DsaPriorityQueue::pop_completed_batch,
+            py::arg("max_items") = 64,
+            py::call_guard<py::gil_scoped_release>())
+        .def("set_paused", &DsaPriorityQueue::set_paused, py::arg("paused"))
+        .def("queue_depths", &DsaPriorityQueue::queue_depths)
+        .def(
+            "shutdown",
+            &DsaPriorityQueue::shutdown,
+            py::call_guard<py::gil_scoped_release>());
 
     m.def(
         "build_descriptors_dry_run",

@@ -183,6 +183,9 @@ def test_the_server_module_serves_each_method_on_its_rpc():
         protocol.REGISTER_DSA_BAR: True,
         protocol.PROBE_FRAMES: False,
         protocol.RETRIEVE: True,
+        protocol.STORE: True,
+        protocol.PROMOTE_BUNDLES: False,
+        protocol.QUERY_CALL_STATUS: False,
     }
 
 

@@ -370,6 +370,7 @@ class LMCacheLayerwiseMPWorkerAdapter(LMCacheMPWorkerAdapter):
         if not early_promoted:
             return activated
         active_promoted = self._active_promoted_map()
+        promote_call_ids: list[int] = []
         for request_id in list(early_promoted):
             if request_id not in scheduled_req_ids:
                 continue
@@ -377,8 +378,16 @@ class LMCacheLayerwiseMPWorkerAdapter(LMCacheMPWorkerAdapter):
                 raise RuntimeError(
                     f"Duplicate promoted retrieve for request_id={request_id}"
                 )
-            active_promoted[request_id] = early_promoted.pop(request_id)
+            entry = early_promoted.pop(request_id)
+            active_promoted[request_id] = entry
             activated.append(request_id)
+            call_id = getattr(entry.future, "call_id", None)
+            if call_id is not None and not entry.future.query():
+                promote_call_ids.append(call_id)
+        if promote_call_ids and isinstance(
+            self.transfer_ctx, LayerwiseTransferContext
+        ):
+            self.transfer_ctx.promote_bundles(promote_call_ids)
         return activated
 
     def get_finished(
@@ -477,6 +486,25 @@ class LMCacheLayerwiseMPWorkerAdapter(LMCacheMPWorkerAdapter):
         combined_retrieves.update(early_recving)
         return finished_stores, (combined_retrieves or None)
 
+    def _submit_retrieve_with_layers(
+        self,
+        request_id: str,
+        op: LoadStoreOp,
+        event: _IpcEvent | None,
+        cache_salt: str,
+        request_configs: dict[str, Any] | None,
+        async_load_layers: int,
+    ) -> None:
+        if isinstance(self.transfer_ctx, LayerwiseTransferContext):
+            with self.transfer_ctx.retrieve_layers_scope(async_load_layers):
+                super().submit_retrieve_request(
+                    request_id, op, event, cache_salt, request_configs
+                )
+        else:
+            super().submit_retrieve_request(
+                request_id, op, event, cache_salt, request_configs
+            )
+
     def submit_retrieve_request(
         self,
         request_id: str,
@@ -489,8 +517,8 @@ class LMCacheLayerwiseMPWorkerAdapter(LMCacheMPWorkerAdapter):
         seen calling :meth:`wait_for_layer_load`."""
         self._drain_stale_draining_entry(request_id)
         self._async_req_ids().discard(request_id)
-        super().submit_retrieve_request(
-            request_id, op, event, cache_salt, request_configs
+        self._submit_retrieve_with_layers(
+            request_id, op, event, cache_salt, request_configs, 0
         )
         if self._gate_verified:
             return
@@ -530,15 +558,15 @@ class LMCacheLayerwiseMPWorkerAdapter(LMCacheMPWorkerAdapter):
                     "until vLLM calls wait_for_layer_load()."
                 )
             self._async_req_ids().add(request_id)
-            super().submit_retrieve_request(
-                request_id, op, event, cache_salt, request_configs
+            self._submit_retrieve_with_layers(
+                request_id, op, event, cache_salt, request_configs, -1
             )
             return
 
         wait_indices = self._first_n_layer_wait_indices(async_load_layers)
         self._async_req_ids().discard(request_id)
-        super().submit_retrieve_request(
-            request_id, op, event, cache_salt, request_configs
+        self._submit_retrieve_with_layers(
+            request_id, op, event, cache_salt, request_configs, async_load_layers
         )
         entry = self.retrieve_futures.pop(request_id, None)
         if entry is None:

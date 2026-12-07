@@ -26,11 +26,21 @@ SET_MODEL_DEPTHS = "layerwise.set_model_depths"
 REGISTER_EVENTS = "layerwise.register_events"
 REGISTER_DSA_BAR = "layerwise.register_dsa_bar"
 RETRIEVE = "layerwise.retrieve"
+STORE = "layerwise.store"
+PROMOTE_BUNDLES = "layerwise.promote_bundles"
+QUERY_CALL_STATUS = "layerwise.query_call_status"
 PROBE_FRAMES = "layerwise.probe_frames"
 
 # Call id of the frame ``layerwise.probe_frames`` publishes; never a retrieve's.
 PROBE_CALL_ID = -1
 DSA_READY_LEADER = -2
+DSA_DONE_OK_LEADER = -3
+DSA_DONE_ERR_LEADER = -4
+
+CALL_STATUS_INFLIGHT = 0
+CALL_STATUS_DONE_OK = 1
+CALL_STATUS_DONE_ERR = -1
+CALL_STATUS_UNKNOWN = -2
 
 
 class SetModelDepthsRequest(msgspec.Struct, frozen=True):
@@ -67,6 +77,7 @@ class RegisterEventsResponse(msgspec.Struct, frozen=True):
     dsa_enabled: bool = False
     dsa_fd_socket_path: str = ""
     gdrdrv_dev: str = "/dev/gdrdrv_xproc"
+    dsa_priority_queue: bool = False
 
 
 class RegisterDsaBarRequest(msgspec.Struct, frozen=True):
@@ -101,6 +112,7 @@ class RetrieveRequest(msgspec.Struct, frozen=True):
     gpu_block_ids: list[list[int]]
     event_ipc_handle: bytes
     skip_first_n_tokens: int = 0
+    async_load_layers: int = 0
 
 
 class RetrieveResponse(msgspec.Struct, frozen=True):
@@ -112,11 +124,58 @@ class RetrieveResponse(msgspec.Struct, frozen=True):
         succeeded: Whether every object was found and copied.
         leaders: Pool event index of each KV cache's batch, by registration
             index; empty when nothing was submitted.
+        queued: Whether batches were accepted onto the server priority queue
+            and will report completion via frames or call-status query.
     """
 
     event_handle: bytes
     succeeded: bool
     leaders: list[int]
+    queued: bool = False
+
+
+class StoreRequest(msgspec.Struct, frozen=True):
+    """A layer-wise store routed onto the server priority queue."""
+
+    call_id: int
+    key: IPCCacheServerKey
+    instance_id: int
+    gpu_block_ids: list[list[int]]
+    event_ipc_handle: bytes
+
+
+class StoreResponse(msgspec.Struct, frozen=True):
+    """The result of a layer-wise store."""
+
+    event_handle: bytes
+    succeeded: bool
+    queued: bool = False
+
+
+class PromoteBundlesRequest(msgspec.Struct, frozen=True):
+    """Promote queued layer-wise transfers for ``call_ids`` into P0."""
+
+    instance_id: int
+    call_ids: list[int]
+
+
+class PromoteBundlesResponse(msgspec.Struct, frozen=True):
+    """Count of waiting batch tasks promoted to P0."""
+
+    moved: int
+
+
+class QueryCallStatusRequest(msgspec.Struct, frozen=True):
+    """Query completion status of queued layer-wise transfers."""
+
+    instance_id: int
+    call_ids: list[int]
+
+
+class QueryCallStatusResponse(msgspec.Struct, frozen=True):
+    """Status code per requested call_id."""
+
+    statuses: list[int]
 
 
 class Frame(msgspec.Struct, frozen=True, array_like=True):

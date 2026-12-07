@@ -302,44 +302,55 @@ class GPULayerwiseCacheContext(GPUCacheContext):
         self._pending_producer_event = None
         return event
 
-    def attach_dsa_backend(self, backend: Any) -> None:
-        to_release: tuple[str, Callable[[str], None]] | None = None
+    def _teardown_dsa_backend(self, backend: Any) -> None:
+        stop_runtime = getattr(backend, "stop_priority_runtime", None)
+        if stop_runtime is not None:
+            stop_runtime()
         with self._dsa_lock:
-            if self._dsa_closed:
-                to_release = backend.close_resources_locked()
-            else:
-                previous = self._dsa_backend
-                self._dsa_backend = backend
-                if previous is not None:
-                    to_release = previous.close_resources_locked()
+            to_release = backend.close_resources_locked()
         if to_release is not None:
             wq_name, release_wq = to_release
             release_wq(wq_name)
 
+    def attach_dsa_backend(self, backend: Any) -> None:
+        to_teardown: Any = None
+        with self._dsa_lock:
+            if self._dsa_closed:
+                backend.active = False
+                to_teardown = backend
+            else:
+                previous = self._dsa_backend
+                self._dsa_backend = backend
+                if previous is not None:
+                    previous.active = False
+                    to_teardown = previous
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
+
     def release_dsa_backend(self) -> None:
-        to_release: tuple[str, Callable[[str], None]] | None = None
+        to_teardown: Any = None
         with self._dsa_lock:
             self._pending_producer_event = None
             backend = self._dsa_backend
             self._dsa_backend = None
             if backend is not None:
-                to_release = backend.close_resources_locked()
-        if to_release is not None:
-            wq_name, release_wq = to_release
-            release_wq(wq_name)
+                backend.active = False
+                to_teardown = backend
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
 
     def close(self) -> None:
-        to_release: tuple[str, Callable[[str], None]] | None = None
+        to_teardown: Any = None
         with self._dsa_lock:
             self._dsa_closed = True
             self._pending_producer_event = None
             backend = self._dsa_backend
             self._dsa_backend = None
             if backend is not None:
-                to_release = backend.close_resources_locked()
-        if to_release is not None:
-            wq_name, release_wq = to_release
-            release_wq(wq_name)
+                backend.active = False
+                to_teardown = backend
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
         super().close()
 
     def transfer_object_group(
