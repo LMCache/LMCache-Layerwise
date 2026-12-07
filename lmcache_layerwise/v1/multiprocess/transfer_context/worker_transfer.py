@@ -224,6 +224,47 @@ class LayerwiseRetrieveFuture(MessagingFuture[bool]):
         self._last_waited = leader
         return True
 
+    def is_layers_ready(self, layers: Sequence[int]) -> bool:
+        """Return whether every KV cache in ``layers`` has completed loading,
+        without blocking."""
+        if not layers:
+            return True
+        call = self._call
+        resolved_leaders: dict[int, int] = {}
+        missing_layers: list[int] = []
+        with call.cond:
+            for layer in layers:
+                leader = call.leaders.get(layer)
+                if leader is None:
+                    missing_layers.append(layer)
+                else:
+                    resolved_leaders[layer] = leader
+
+        if missing_layers:
+            if not self._raw.query():
+                return False
+            response = self._resolve()
+            if not response.leaders:
+                return True
+            for layer in missing_layers:
+                if not 0 <= layer < len(response.leaders) or response.leaders[layer] == -1:
+                    raise RuntimeError(
+                        f"The layer-wise retrieve has no event for KV cache {layer}."
+                    )
+                resolved_leaders[layer] = response.leaders[layer]
+
+        checked_events: set[int] = set()
+        for layer in layers:
+            leader = resolved_leaders[layer]
+            if leader == protocol.DSA_READY_LEADER:
+                continue
+            if leader in checked_events:
+                continue
+            checked_events.add(leader)
+            if not self._pool.query(leader):
+                return False
+        return True
+
     def _log_stats(self, stats: _WaitStats) -> None:
         """Log the layer waits and frame arrivals of this retrieve, once."""
         stats.logged = True
