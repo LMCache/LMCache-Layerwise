@@ -1,0 +1,769 @@
+--- a/gdrdrv.h
++++ b/gdrdrv.h
+@@ -174,6 +174,19 @@
+ 
+ //-----------
+ 
++struct GDRDRV_IOC_EXPORT_MR_PARAMS
++{
++    gdr_hnd_t handle;
++    __s32 export_fd;
++    __u32 page_size;
++    __u64 va;
++    __u64 mapped_size;
++};
++
++#define GDRDRV_IOC_EXPORT_MR _IOWR(GDRDRV_IOCTL, 9, struct GDRDRV_IOC_EXPORT_MR_PARAMS)
++
++//-----------
++
+ struct GDRDRV_IOC_GET_VERSION_PARAMS
+ {
+     // out
+--- a/gdrdrv.c
++++ b/gdrdrv.c
+@@ -39,6 +39,10 @@
+ #include <linux/pci.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/kref.h>
++#include <linux/anon_inodes.h>
++#include <linux/file.h>
++#include <linux/atomic.h>
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,11,0)
+ #include <linux/sched/signal.h>
+@@ -102,6 +106,7 @@
+ //-----------------------------------------------------------------------------
+ 
+ static atomic64_t gdrdrv_nv_get_pages_refcount = ATOMIC_INIT(0);
++static atomic64_t gdrdrv_active_export_count = ATOMIC_INIT(0);
+ 
+ //-----------------------------------------------------------------------------
+ 
+@@ -171,8 +176,7 @@
+ }
+ static inline pgprot_t pgprot_modify_device(pgprot_t old_prot)
+ {
+-    // Device mapping should never be called on x86
+-    BUG_ON(1);
++    WARN_ON_ONCE(1);
+     return old_prot;
+ }
+ #define get_tsc_khz() cpu_khz // tsc_khz
+@@ -192,8 +196,7 @@
+ }
+ static inline pgprot_t pgprot_modify_device(pgprot_t old_prot)
+ {
+-    // Device mapping should never be called on PPC64
+-    BUG_ON(1);
++    WARN_ON_ONCE(1);
+     return old_prot;
+ }
+ #define get_tsc_khz() (get_cycles()/1000) // dirty hack
+@@ -302,7 +305,10 @@
+ 
+ //-----------------------------------------------------------------------------
+ 
+-#define DEVNAME "gdrdrv"
++#ifndef GDRDRV_DEVNAME
++#define GDRDRV_DEVNAME "gdrdrv"
++#endif
++#define DEVNAME GDRDRV_DEVNAME
+ 
+ #define gdr_msg(KRNLVL, FMT, ARGS...) printk(KRNLVL DEVNAME ":%s:" FMT, __func__, ## ARGS)
+ //#define gdr_msg(KRNLVL, FMT, ARGS...) printk_ratelimited(KRNLVL DEVNAME ":" FMT, ## ARGS)
+@@ -371,6 +377,7 @@
+ 
+ struct gdr_mr {
+     struct list_head node;
++    struct kref refcount;
+     gdr_hnd_t handle;
+     u64 offset;
+     u64 p2p_token;
+@@ -391,6 +398,13 @@
+ };
+ typedef struct gdr_mr gdr_mr_t;
+ 
++struct gdr_export_obj {
++    gdr_mr_t *mr;
++    gdr_mr_type_t cpu_mapping_type;
++    atomic_t mmap_called;
++};
++typedef struct gdr_export_obj gdr_export_obj_t;
++
+ static inline bool gdr_mr_supports_cache_mapping(gdr_mr_t *mr)
+ {
+     bool ret = false;
+@@ -465,11 +479,25 @@
+ 
+ //-----------------------------------------------------------------------------
+ 
++static gdr_mr_type_t gdr_resolve_mapping_type(gdr_mr_t *mr)
++{
++    if (mr->req_mapping_type != GDR_MR_NONE) {
++        return mr->req_mapping_type;
++    } else if (gdr_mr_supports_cache_mapping(mr)) {
++        WARN_ON_ONCE(!gdrdrv_cpu_could_cache_gpu_mappings);
++        return GDR_MR_CACHING;
++    } else if (gdrdrv_cpu_must_use_device_mapping) {
++        return GDR_MR_DEVICE;
++    } else {
++        return GDR_MR_WC;
++    }
++}
++
+ static int gdrdrv_check_same_process(gdr_info_t *info, struct task_struct *tsk)
+ {
+     int same_proc;
+-    BUG_ON(0 == info);
+-    BUG_ON(0 == tsk);
++    if (WARN_ON(!info || !tsk))
++        return 0;
+     same_proc = (info->tgid == task_tgid(tsk)) ; // these tasks belong to the same task group
+     if (!same_proc) {
+         gdr_dbg("check failed, info:{tgid=%p} this tsk={tgid=%p}\n",
+@@ -553,35 +581,21 @@
+ 
+ //-----------------------------------------------------------------------------
+ 
+-/**
+- * Clean up and free all resources (e.g., page_table) associated with this mr.
+- *
+- * Prerequisites:
+- * - mr->sem must be under down_write before calling this function.
+- * - There is no mapping associated with this mr.
+- *
+- * After this function returns, mr is freed and cannot be accessed anymore.
+- *
+- */
+-static void gdr_free_mr_unlocked(gdr_mr_t *mr)
++static void gdr_mr_release_kref(struct kref *kref)
+ {
++    gdr_mr_t *mr = container_of(kref, gdr_mr_t, refcount);
+     int status = 0;
+     nvidia_p2p_page_table_t *page_table = NULL;
+ 
+-    BUG_ON(!mr);
+-    BUG_ON(gdr_mr_is_mapped(mr));
+-
++    down_write(&mr->sem);
++    WARN_ON(gdr_mr_is_mapped(mr));
+     page_table = mr->page_table;
++    up_write(&mr->sem);
++
+     if (page_table) {
+         gdr_info("invoking nvidia_p2p_put_pages(va=0x%llx p2p_tok=%llx va_tok=%x)\n",
+                  mr->va, mr->p2p_token, mr->va_space);
+ 
+-        // We reach here before gdrdrv_get_pages_free_callback.
+-        // However, it might be waiting on semaphore.
+-        // Release the semaphore to let it progresses.
+-        up_write(&mr->sem);
+-
+-        // In case gdrdrv_get_pages_free_callback is inflight, nvidia_p2p_put_pages will be blocked.
+         #ifdef NVIDIA_P2P_CAP_GET_PAGES_PERSISTENT_API
+         if (gdr_use_persistent_mapping()) {
+             status = nvidia_p2p_put_pages_persistent(mr->va, page_table, 0);
+@@ -606,10 +620,6 @@
+         }
+     } else {
+         gdr_dbg("invoking unpin_buffer while callback has already been fired\n");
+-
+-        // From this point, no other code paths will access this mr.
+-        // We release semaphore and clear the mr.
+-        up_write(&mr->sem);
+     }
+ 
+     memset(mr, 0, sizeof(*mr));
+@@ -623,8 +633,8 @@
+ {
+     gdr_info_t *info = filp->private_data;
+     gdr_mr_t *mr = NULL;
+-    nvidia_p2p_page_table_t *page_table = NULL;
+     struct list_head *p, *n;
++    LIST_HEAD(release_list);
+ 
+     gdr_dbg("closing\n");
+ 
+@@ -635,23 +645,26 @@
+ 
+     mutex_lock(&info->lock);
+     list_for_each_safe(p, n, &info->mr_list) {
+-        page_table = NULL;
+-
+         mr = list_entry(p, gdr_mr_t, node);
+ 
+         down_write(&mr->sem);
+-        gdr_info("freeing MR=0x%px\n", mr);
++        gdr_info("releasing MR=0x%px\n", mr);
+ 
+         if (gdr_mr_is_mapped(mr)) {
+             gdr_mr_destroy_all_mappings(mr);
+         }
+ 
+-        list_del(&mr->node);
+-
+-        gdr_free_mr_unlocked(mr);
++        list_move(&mr->node, &release_list);
++        up_write(&mr->sem);
+     }
+     mutex_unlock(&info->lock);
+ 
++    list_for_each_safe(p, n, &release_list) {
++        mr = list_entry(p, gdr_mr_t, node);
++        list_del(&mr->node);
++        kref_put(&mr->refcount, gdr_mr_release_kref);
++    }
++
+     filp->f_mapping = NULL;
+ 
+     kfree(info);
+@@ -671,10 +684,10 @@
+         mr = list_entry(p, gdr_mr_t, node);
+         gdr_dbg("mr->handle=0x%llx handle=0x%llx\n", mr->handle, handle);
+         if (handle == mr->handle)
+-            break;
++            return mr;
+     }
+ 
+-    return mr;
++    return NULL;
+ }
+ 
+ /** 
+@@ -808,6 +821,7 @@
+     cycles_t ta, tb;
+     #endif
+     u32 get_pages_flags;
++    int mr_locked = 0;
+ 
+     mr = kmalloc(sizeof(gdr_mr_t), GFP_KERNEL);
+     if (!mr) {
+@@ -824,6 +838,7 @@
+     rounded_size     = page_virt_end - page_virt_start;
+ 
+     init_rwsem(&mr->sem);
++    kref_init(&mr->refcount);
+ 
+     free_callback_fn = gdr_use_persistent_mapping() ? NULL : gdrdrv_get_pages_free_callback;
+ 
+@@ -871,6 +886,7 @@
+ 
+     // We take this semaphore to prevent race with gdrdrv_get_pages_free_callback.
+     down_write(&mr->sem);
++    mr_locked = 1;
+ 
+     #ifdef NVIDIA_P2P_CAP_GET_PAGES_PERSISTENT_API
+     if (free_callback_fn) {
+@@ -959,13 +975,16 @@
+         list_add(&mr->node, &info->mr_list);
+         *p_handle = mr->handle;
+         up_write(&mr->sem);
++        mr_locked = 0;
+     }
+     mutex_unlock(&info->lock);
+ 
+ 
+ out:
+     if (ret && mr) {
+-        gdr_free_mr_unlocked(mr);
++        if (mr_locked)
++            up_write(&mr->sem);
++        kref_put(&mr->refcount, gdr_mr_release_kref);
+         mr = NULL;
+     }
+ 
+@@ -997,13 +1016,14 @@
+         // Remove this handle from the list under info->lock.
+         // Now race with gdrdrv_get_pages_free_callback is the only thing we need to care about.
+         list_del(&mr->node);
++        up_write(&mr->sem);
+     }
+     mutex_unlock(&info->lock);
+ 
+     if (ret)
+         goto out;
+ 
+-    gdr_free_mr_unlocked(mr);
++    kref_put(&mr->refcount, gdr_mr_release_kref);
+ 
+  out:
+     return ret;
+@@ -1356,6 +1376,95 @@
+ 
+ //-----------------------------------------------------------------------------
+ 
++static const struct file_operations gdrdrv_export_fops;
++
++static int gdrdrv_export_mr(gdr_info_t *info, void __user *_params)
++{
++    struct GDRDRV_IOC_EXPORT_MR_PARAMS params = {0};
++    gdr_mr_t *mr = NULL;
++    gdr_export_obj_t *exp = NULL;
++    gdr_mr_type_t cpu_mapping_type = GDR_MR_NONE;
++    struct file *file = NULL;
++    int fd = -1;
++    int ret = 0;
++
++    if (!gdr_use_persistent_mapping()) {
++        gdr_err("export_mr requires persistent mapping\n");
++        return -EOPNOTSUPP;
++    }
++
++    if (copy_from_user(&params, _params, sizeof(params))) {
++        gdr_err("copy_from_user failed on user pointer 0x%px\n", _params);
++        return -EFAULT;
++    }
++
++    mr = gdr_get_mr_from_handle_read(info, params.handle);
++    if (!mr) {
++        gdr_err("unexpected handle %llx in export_mr\n", params.handle);
++        return -EINVAL;
++    }
++
++    if (mr->cb_flag || !mr->page_table || mr->page_table->entries <= 0 || mr->offset != 0) {
++        gdr_err("invalid mr state in export_mr handle=%llx\n", params.handle);
++        gdr_put_mr_read(mr);
++        return -EINVAL;
++    }
++
++    cpu_mapping_type = gdr_resolve_mapping_type(mr);
++    if (cpu_mapping_type == GDR_MR_NONE || (mr->force_pci && cpu_mapping_type == GDR_MR_CACHING)) {
++        gdr_err("invalid mapping type %d in export_mr\n", cpu_mapping_type);
++        gdr_put_mr_read(mr);
++        return -EINVAL;
++    }
++
++    params.page_size = mr->page_size;
++    params.va = mr->va;
++    params.mapped_size = mr->mapped_size;
++    kref_get(&mr->refcount);
++    gdr_put_mr_read(mr);
++
++    exp = kzalloc(sizeof(*exp), GFP_KERNEL);
++    if (!exp) {
++        kref_put(&mr->refcount, gdr_mr_release_kref);
++        return -ENOMEM;
++    }
++    exp->mr = mr;
++    exp->cpu_mapping_type = cpu_mapping_type;
++    atomic_set(&exp->mmap_called, 0);
++
++    fd = get_unused_fd_flags(O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        ret = fd;
++        kref_put(&exp->mr->refcount, gdr_mr_release_kref);
++        kfree(exp);
++        return ret;
++    }
++
++    file = anon_inode_getfile(DEVNAME "-mr", &gdrdrv_export_fops, exp, O_RDWR | O_CLOEXEC);
++    if (IS_ERR(file)) {
++        ret = PTR_ERR(file);
++        put_unused_fd(fd);
++        kref_put(&exp->mr->refcount, gdr_mr_release_kref);
++        kfree(exp);
++        return ret;
++    }
++
++    atomic64_inc(&gdrdrv_active_export_count);
++    params.export_fd = fd;
++
++    if (copy_to_user(_params, &params, sizeof(params))) {
++        gdr_err("copy_to_user failed on user pointer 0x%px\n", _params);
++        put_unused_fd(fd);
++        fput(file);
++        return -EFAULT;
++    }
++
++    fd_install(fd, file);
++    return 0;
++}
++
++//-----------------------------------------------------------------------------
++
+ static int gdrdrv_ioctl(struct inode *inode, struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+     int ret = 0;
+@@ -1412,6 +1521,10 @@
+         ret = gdrdrv_req_mapping_type(info, argp);
+         break;
+ 
++    case GDRDRV_IOC_EXPORT_MR:
++        ret = gdrdrv_export_mr(info, argp);
++        break;
++
+     case GDRDRV_IOC_GET_VERSION:
+         ret = gdrdrv_get_version(info, argp);
+         break;
+@@ -1503,13 +1616,15 @@
+     // https://elixir.bootlin.com/linux/v5.13/source/arch/x86/mm/pat/memtype.c#L1047-L1055.
+     // As a WAR, we call io_remap_pfn_range for each host `PAGE_SIZE` one by
+     // one until we cover the entire `size`.
+-    BUG_ON(!vma);
++    if (WARN_ON(!vma))
++        return -EINVAL;
+     if (gdrdrv_pat_enabled() && !(vaddr == vma->vm_start && size == (vma->vm_end - vma->vm_start))) {
+         size_t remaining_size = size;
+         unsigned long chunk_pfn = pfn;
+         unsigned long chunk_vaddr = vaddr;
+         const unsigned long chunk_size = PAGE_SIZE;
+-        BUG_ON(size % PAGE_SIZE != 0);
++        if (WARN_ON(size % PAGE_SIZE != 0))
++            return -EINVAL;
+         while (remaining_size > 0) {
+             status = __gdrdrv_io_remap_pfn_range(vma, chunk_vaddr, chunk_pfn, chunk_size, prot);
+             if (status) {
+@@ -1579,6 +1694,56 @@
+     return ret;
+ }
+ 
++static int gdrdrv_map_mr_to_vma(gdr_mr_t *mr, struct vm_area_struct *vma, gdr_mr_type_t cpu_mapping_type)
++{
++    int ret = 0;
++    size_t size = vma->vm_end - vma->vm_start;
++    int p = 0;
++    unsigned long vaddr = vma->vm_start;
++
++    do {
++        unsigned long paddr = mr->page_table->pages[p]->physical_address;
++        unsigned nentries = 1;
++        size_t len;
++
++        gdr_dbg("range start with p=%d vaddr=%lx page_paddr=%lx\n", p, vaddr, paddr);
++
++        ++p;
++        {
++            unsigned long prev_page_paddr = mr->page_table->pages[p-1]->physical_address;
++            for (; p < mr->page_table->entries; ++p) {
++                struct nvidia_p2p_page *page = mr->page_table->pages[p];
++                unsigned long cur_page_paddr = page->physical_address;
++                if (prev_page_paddr + GPU_PAGE_SIZE != cur_page_paddr) {
++                    gdr_dbg("non-contig p=%d prev_page_paddr=%lx cur_page_paddr=%lx\n",
++                            p, prev_page_paddr, cur_page_paddr);
++                    break;
++                }
++                prev_page_paddr = cur_page_paddr;
++                ++nentries;
++            }
++        }
++        len = MIN(size, GPU_PAGE_SIZE * nentries);
++        gdr_dbg("mapping p=%u entries=%d len=%zu vaddr=%lx paddr=%lx\n",
++                p, nentries, len, vaddr, paddr);
++
++        ret = gdrdrv_remap_gpu_mem(vma, vaddr, paddr, len, cpu_mapping_type);
++        if (ret) {
++            gdr_err("error %d in gdrdrv_remap_gpu_mem\n", ret);
++            return ret;
++        }
++        vaddr += len;
++        size -= len;
++    } while (size && p < mr->page_table->entries);
++
++    if (vaddr != vma->vm_end) {
++        gdr_err("vaddr=%lx != vm_end=%lx\n", vaddr, vma->vm_end);
++        return -EINVAL;
++    }
++
++    return 0;
++}
++
+ //-----------------------------------------------------------------------------
+ // BUG: should obtain GPU_PAGE_SIZE from page_table!!!
+ 
+@@ -1590,8 +1755,6 @@
+     gdr_hnd_t handle;
+     gdr_mr_t *mr = NULL;
+     u64 offset;
+-    int p = 0;
+-    unsigned long vaddr;
+     gdr_mr_type_t cpu_mapping_type = GDR_MR_NONE;
+ 
+     gdr_info("mmap filp=0x%px vma=0x%px vm_file=0x%px start=0x%lx size=%zu off=0x%lx\n", filp, vma, vma->vm_file, vma->vm_start, size, vma->vm_pgoff);
+@@ -1657,67 +1820,8 @@
+     mr->cpu_mapping_type = GDR_MR_NONE;
+     vma->vm_ops = &gdrdrv_vm_ops;
+ 
+-    // nvidia_p2p_get_pages* always return PFNs with the same mapping type.
+-    if (mr->req_mapping_type != GDR_MR_NONE) {
+-        cpu_mapping_type = mr->req_mapping_type;
+-    } else if (gdr_mr_supports_cache_mapping(mr)) {
+-        WARN_ON_ONCE(!gdrdrv_cpu_could_cache_gpu_mappings);
+-        cpu_mapping_type = GDR_MR_CACHING;
+-    } else if (gdrdrv_cpu_must_use_device_mapping) {
+-        cpu_mapping_type = GDR_MR_DEVICE;
+-    } else {
+-        cpu_mapping_type = GDR_MR_WC;
+-    }
+-
+-    // check for physically contiguous IO ranges
+-    p = 0;
+-    vaddr = vma->vm_start;
+-    do {
+-        // map individual physically contiguous IO ranges
+-        unsigned long paddr = mr->page_table->pages[p]->physical_address;
+-        unsigned nentries = 1;
+-        size_t len;
+-
+-        gdr_dbg("range start with p=%d vaddr=%lx page_paddr=%lx\n", p, vaddr, paddr);
+-
+-        ++p;
+-        // check p-1 and p for contiguity
+-        {
+-            unsigned long prev_page_paddr = mr->page_table->pages[p-1]->physical_address;
+-            for(; p < mr->page_table->entries; ++p) {
+-                struct nvidia_p2p_page *page = mr->page_table->pages[p];
+-                unsigned long cur_page_paddr = page->physical_address;
+-                //gdr_dbg("p=%d prev_page_paddr=%lx cur_page_paddr=%lx\n",
+-                //        p, prev_page_paddr, cur_page_paddr);
+-                if (prev_page_paddr + GPU_PAGE_SIZE != cur_page_paddr) {
+-                    gdr_dbg("non-contig p=%d prev_page_paddr=%lx cur_page_paddr=%lx\n",
+-                            p, prev_page_paddr, cur_page_paddr);
+-                    break;
+-                }
+-                prev_page_paddr = cur_page_paddr;
+-                ++nentries;
+-            }
+-        }
+-        // offset not supported, see check above
+-        len = MIN(size, GPU_PAGE_SIZE * nentries);
+-        // phys range is [paddr, paddr+len-1]
+-        gdr_dbg("mapping p=%u entries=%d offset=%llx len=%zu vaddr=%lx paddr=%lx\n", 
+-                p, nentries, offset, len, vaddr, paddr);
+-
+-        ret = gdrdrv_remap_gpu_mem(vma, vaddr, paddr, len, cpu_mapping_type);
+-        if (ret) {
+-            gdr_err("error %d in gdrdrv_remap_gpu_mem\n", ret);
+-            goto out;
+-        }
+-        vaddr += len;
+-        size -= len;
+-        offset = 0;
+-    } while(size && p < mr->page_table->entries);
+-
+-    if (vaddr != vma->vm_end) {
+-        gdr_err("vaddr=%lx != vm_end=%lx\n", vaddr, vma->vm_end);
+-        ret = -EINVAL;
+-    }
++    cpu_mapping_type = gdr_resolve_mapping_type(mr);
++    ret = gdrdrv_map_mr_to_vma(mr, vma, cpu_mapping_type);
+ 
+ out:
+     if (ret) {
+@@ -1730,9 +1834,8 @@
+         mr->vma = vma;
+         mr->mapping = filp->f_mapping;
+ 
+-        BUG_ON(cpu_mapping_type == GDR_MR_NONE);
+-        // An mr with force_pci=1 should have not been mapped as cached on the CPU
+-        BUG_ON(mr->force_pci && (cpu_mapping_type == GDR_MR_CACHING));
++        WARN_ON(cpu_mapping_type == GDR_MR_NONE);
++        WARN_ON(mr->force_pci && (cpu_mapping_type == GDR_MR_CACHING));
+         mr->cpu_mapping_type = cpu_mapping_type;
+ 
+         gdr_dbg("mr vma=0x%px mapping=0x%px\n", mr->vma, mr->mapping);
+@@ -1746,6 +1849,88 @@
+ 
+ //-----------------------------------------------------------------------------
+ 
++static int gdrdrv_export_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++    int ret = 0;
++    size_t size = vma->vm_end - vma->vm_start;
++    gdr_export_obj_t *exp = filp->private_data;
++    gdr_mr_t *mr = NULL;
++
++    if (!exp || !exp->mr) {
++        gdr_err("export filp contains no mr\n");
++        return -EIO;
++    }
++
++    if (!(vma->vm_flags & VM_SHARED)) {
++        gdr_err("export mmap requires MAP_SHARED\n");
++        return -EINVAL;
++    }
++
++    if (vma->vm_pgoff != 0) {
++        gdr_err("export mmap requires zero offset, got 0x%lx\n", vma->vm_pgoff);
++        return -EINVAL;
++    }
++
++    if (atomic_cmpxchg(&exp->mmap_called, 0, 1) != 0) {
++        gdr_err("export fd has already been mapped\n");
++        return -EBUSY;
++    }
++
++    mr = exp->mr;
++    down_read(&mr->sem);
++
++    if (mr->cb_flag || !mr->page_table || mr->page_table->entries <= 0 || mr->offset != 0) {
++        gdr_err("invalid exported mr state\n");
++        ret = -EINVAL;
++        goto out;
++    }
++
++    if (size == 0 || size != mr->mapped_size || (size % PAGE_SIZE) != 0) {
++        gdr_err("export mmap size %zu mismatch mapped_size %llu\n", size, mr->mapped_size);
++        ret = -EINVAL;
++        goto out;
++    }
++
++    if (size > GPU_PAGE_SIZE * mr->page_table->entries) {
++        gdr_err("export mmap size %zu exceeds page_table\n", size);
++        ret = -EINVAL;
++        goto out;
++    }
++
++    ret = gdrdrv_map_mr_to_vma(mr, vma, exp->cpu_mapping_type);
++
++out:
++    up_read(&mr->sem);
++    if (ret) {
++        atomic_set(&exp->mmap_called, 0);
++    }
++    return ret;
++}
++
++static int gdrdrv_export_release(struct inode *inode, struct file *filp)
++{
++    gdr_export_obj_t *exp = filp->private_data;
++
++    if (!exp)
++        return 0;
++
++    filp->private_data = NULL;
++    atomic64_dec(&gdrdrv_active_export_count);
++    if (exp->mr) {
++        kref_put(&exp->mr->refcount, gdr_mr_release_kref);
++    }
++    kfree(exp);
++    return 0;
++}
++
++static const struct file_operations gdrdrv_export_fops = {
++    .owner   = THIS_MODULE,
++    .mmap    = gdrdrv_export_mmap,
++    .release = gdrdrv_export_release,
++};
++
++//-----------------------------------------------------------------------------
++
+ static int gdrdrv_proc_params_read(struct seq_file *s, void *v)
+ {
+     seq_printf(s, "Version: %s\n", GDRDRV_VERSION_STRING);
+@@ -1753,6 +1938,8 @@
+     seq_printf(s, "Use persistent mapping: %s\n", gdr_use_persistent_mapping() ? "yes" : "no");
+     seq_printf(s, "dbg_enabled: %d\n", dbg_enabled);
+     seq_printf(s, "info_enabled: %d\n", info_enabled);
++    seq_printf(s, "nv_get_pages_refcount: %lld\n", atomic64_read(&gdrdrv_nv_get_pages_refcount));
++    seq_printf(s, "active_export_count: %lld\n", atomic64_read(&gdrdrv_active_export_count));
+     return 0;
+ }
+ 
+@@ -1817,7 +2004,7 @@
+ static int gdrdrv_procfs_init(void)
+ {
+     int status = 0;
+-    char gdrdrv_proc_dir_name[20];
++    char gdrdrv_proc_dir_name[64];
+     int gdrdrv_proc_dir_mode = (S_IFDIR | S_IRUGO | S_IXUGO);
+ 
+     struct proc_dir_entry *entry;
+@@ -1838,13 +2025,10 @@
+         goto out;
+     }
+ 
+-    if (dbg_enabled) {
+-        entry_mode = (S_IFREG | S_IRUSR | S_IRGRP);
+-        entry = proc_create("nv_get_pages_refcount", entry_mode, gdrdrv_proc_dir_entry, &gdrdrv_proc_ngp_refcount_proc_ops);
+-        if (!entry) {
+-            status = EINVAL;
+-            goto out;
+-        }
++    entry = proc_create("nv_get_pages_refcount", entry_mode, gdrdrv_proc_dir_entry, &gdrdrv_proc_ngp_refcount_proc_ops);
++    if (!entry) {
++        status = EINVAL;
++        goto out;
+     }
+ 
+ out:
+@@ -1893,7 +2077,7 @@
+     }
+     if (gdrdrv_major == 0) gdrdrv_major = result; /* dynamic */
+ 
+-    gdr_msg(KERN_INFO, "loading gdrdrv version %s built for %s NVIDIA driver\n", GDRDRV_VERSION_STRING, GDRDRV_BUILT_FOR_NVIDIA_FLAVOR_STRING);
++    gdr_msg(KERN_INFO, "loading %s version %s built for %s NVIDIA driver\n", DEVNAME, GDRDRV_VERSION_STRING, GDRDRV_BUILT_FOR_NVIDIA_FLAVOR_STRING);
+     gdr_msg(KERN_INFO, "device registered with major number %d\n", gdrdrv_major);
+     gdr_msg(KERN_INFO, "dbg traces %s, info traces %s", dbg_enabled ? "enabled" : "disabled", info_enabled ? "enabled" : "disabled");
+ 
+@@ -1947,6 +2131,7 @@
+ static void __exit gdrdrv_cleanup(void)
+ {
+     int64_t last_nv_get_pages_refcount;
++    int64_t last_active_export_count;
+     gdr_msg(KERN_INFO, "unregistering major number %d\n", gdrdrv_major);
+ 
+     gdrdrv_procfs_cleanup();
+@@ -1955,10 +2140,9 @@
+     unregister_chrdev(gdrdrv_major, DEVNAME);
+ 
+     last_nv_get_pages_refcount = atomic64_read(&gdrdrv_nv_get_pages_refcount);
+-    if (dbg_enabled)
+-        WARN_ON(0 != last_nv_get_pages_refcount);
+-    else
+-        BUG_ON(0 != last_nv_get_pages_refcount);
++    last_active_export_count = atomic64_read(&gdrdrv_active_export_count);
++    WARN_ON(0 != last_nv_get_pages_refcount);
++    WARN_ON(0 != last_active_export_count);
+ }
+ 
+ //-----------------------------------------------------------------------------
+--- a/Makefile
++++ b/Makefile
+@@ -22,10 +22,10 @@
+ 
+ kver_major:=$(shell echo $(KERNELRELEASE) | awk -F '.' '// { print $$2;}' )
+ 
+-obj-m := nv-p2p-dummy.o
+-obj-m += gdrdrv.o
++obj-m := gdrdrv_xproc.o
++gdrdrv_xproc-y := gdrdrv.o
+ 
+-ccflags-y += -I$(NVIDIA_SRC_DIR)
++ccflags-y += -I$(NVIDIA_SRC_DIR) -DGDRDRV_DEVNAME=\"gdrdrv_xproc\"
+ 
+ ifeq ($(NVIDIA_IS_OPENSOURCE),y)
+ ccflags-y += -DGDRDRV_OPENSOURCE_NVIDIA
+@@ -49,12 +49,13 @@
+ DEPMOD := /sbin/depmod
+ 
+ export NVIDIA_SRC_DIR ?= $(shell { find /usr/src/kernel-modules/nvidia-* /usr/src/nvidia-* -name "nv-p2p.c" -print -quit | xargs dirname || echo "NVIDIA_DRIVER_MISSING"; } 2>/dev/null)
++NVIDIA_SYMVERS ?= $(shell find /var/lib/dkms/nvidia -path "*/$(KVER)/*/module/Module.symvers" -print -quit 2>/dev/null)
+ 
+ # On RHEL10, shell with $(PARAMS) is not properly expanded. Use := to force expansion.
+ _NVIDIA_IS_OPENSOURCE := $(shell grep -r "MODULE_LICENSE" $(NVIDIA_SRC_DIR)/ | grep -s -q "GPL" && echo "y")
+ export NVIDIA_IS_OPENSOURCE ?= $(_NVIDIA_IS_OPENSOURCE)
+ 
+-CONF_SCRIPT_DIR ?= $(PWD)/../../scripts
++CONF_SCRIPT_DIR ?= $(PWD)/scripts
+ _HAVE_VM_FLAGS_SET := $(shell $(CONF_SCRIPT_DIR)/test_gdrdrv_HAVE_VM_FLAGS_SET.sh -k $(KVER))
+ export HAVE_VM_FLAGS_SET ?= $(_HAVE_VM_FLAGS_SET)
+ _HAVE_PROC_OPS := $(shell $(CONF_SCRIPT_DIR)/test_gdrdrv_HAVE_PROC_OPS.sh -k $(KVER))
+@@ -65,13 +66,14 @@
+ build:
+ 	@ echo "Picking NVIDIA driver sources from NVIDIA_SRC_DIR=$(NVIDIA_SRC_DIR). If that does not meet your expectation, you might have a stale driver still around and that might cause problems."
+ 	@ echo "Setting NVIDIA_IS_OPENSOURCE=$(NVIDIA_IS_OPENSOURCE)"
++	@ echo "Setting NVIDIA_SYMVERS=$(NVIDIA_SYMVERS)"
+ 	@ echo "Setting HAVE_VM_FLAGS_SET=$(HAVE_VM_FLAGS_SET)"
+ 	@ echo "Setting HAVE_PROC_OPS=$(HAVE_PROC_OPS)"
+-	@ $(MAKE) -C $(KDIR) $(MAKE_PARAMS) M=$(PWD) modules
++	@ $(MAKE) -C $(KDIR) $(MAKE_PARAMS) M=$(PWD) $(if $(NVIDIA_SYMVERS),KBUILD_EXTRA_SYMBOLS=$(NVIDIA_SYMVERS)) modules
+ 
+ install: build
+ 	[ -d $(DESTDIR)/$(MODULE_DESTDIR) ] || mkdir -p $(DESTDIR)/$(MODULE_DESTDIR)
+-	cp gdrdrv.ko $(DESTDIR)/$(MODULE_DESTDIR)
++	cp gdrdrv_xproc.ko $(DESTDIR)/$(MODULE_DESTDIR)
+ 	if [ ! -n "$(DESTDIR)" ]; then $(DEPMOD) -ae $(KVER); fi
+ 
+ help:

@@ -24,11 +24,13 @@ from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 
 SET_MODEL_DEPTHS = "layerwise.set_model_depths"
 REGISTER_EVENTS = "layerwise.register_events"
+REGISTER_DSA_BAR = "layerwise.register_dsa_bar"
 RETRIEVE = "layerwise.retrieve"
 PROBE_FRAMES = "layerwise.probe_frames"
 
 # Call id of the frame ``layerwise.probe_frames`` publishes; never a retrieve's.
 PROBE_CALL_ID = -1
+DSA_READY_LEADER = -2
 
 
 class SetModelDepthsRequest(msgspec.Struct, frozen=True):
@@ -62,6 +64,28 @@ class RegisterEventsResponse(msgspec.Struct, frozen=True):
     layer_batch: int
     handles: list[bytes]
     frames_port: int = 0
+    dsa_enabled: bool = False
+    dsa_fd_socket_path: str = ""
+    gdrdrv_dev: str = "/dev/gdrdrv_xproc"
+
+
+class RegisterDsaBarRequest(msgspec.Struct, frozen=True):
+    """Per-layer BAR1 export descriptors sent over the DSA affinity RPC."""
+
+    instance_id: int
+    export_ids: list[bytes]
+    alloc_mapped_sizes: list[int]
+    layer_alloc_indices: list[int]
+    layer_bar_offsets: list[int]
+    layer_nbytes: list[int]
+
+
+class RegisterDsaBarResponse(msgspec.Struct, frozen=True):
+    """Server acknowledgement after mmapping BAR1 and binding a DSA WQ."""
+
+    enabled: bool
+    wq_name: str = ""
+    num_allocs: int = 0
 
 
 class RetrieveRequest(msgspec.Struct, frozen=True):

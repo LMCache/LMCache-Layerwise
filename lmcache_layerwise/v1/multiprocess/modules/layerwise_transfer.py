@@ -43,6 +43,19 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache_layerwise.v1.multiprocess import protocol
+from lmcache_layerwise.v1.multiprocess.dsa_fd_channel import (
+    DsaFdChannelServer,
+    dsa_fd_channel_path,
+)
+from lmcache_layerwise.v1.multiprocess.dsa_transfer import (
+    DsaConfig,
+    parse_dsa_config,
+    server_attach_dsa_bar,
+)
+from lmcache_layerwise.v1.multiprocess.dsa_wq_manager import (
+    DsaWqManager,
+    dsa_fail_fast,
+)
 from lmcache_layerwise.v1.platform.base.event_pool import EventPool
 from lmcache_layerwise.v1.platform.devices.cuda.cache_context import (
     GPULayerwiseCacheContext,
@@ -103,6 +116,11 @@ class _RetrieveSignal:
         for layer in layers:
             self.leaders[layer] = leader
         self._publish(leader, layers)
+
+    def mark_dsa_ready(self, layers: list[int]) -> None:
+        for layer in layers:
+            self.leaders[layer] = protocol.DSA_READY_LEADER
+        self._publish(protocol.DSA_READY_LEADER, layers)
 
 
 class _FramePublisher:
@@ -198,12 +216,19 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
                 "lmcache_driven or auto"
             )
         config = build_ctx.config_for(cls)
+        dsa_config = parse_dsa_config(config)
+        dsa_fd_socket_path = ""
+        if dsa_config.enable:
+            mp_port = getattr(build_ctx.mp_config, "port", 0)
+            dsa_fd_socket_path = dsa_fd_channel_path(int(mp_port))
         return cls(
             build_ctx.engine_context,
             layer_batch=_batch_layers(config),
             enqueue_per_batch=_enqueue_per_batch(config),
             frames_host=build_ctx.mp_config.host,
             frames_port=_frames_port(config),
+            dsa_config=dsa_config,
+            dsa_fd_socket_path=dsa_fd_socket_path,
         )
 
     def __init__(
@@ -213,23 +238,52 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         enqueue_per_batch: bool = False,
         frames_host: str = "localhost",
         frames_port: int = 0,
+        *,
+        dsa_config: DsaConfig | None = None,
+        dsa_fd_socket_path: str = "",
+        dsa_wq_manager: DsaWqManager | None = None,
     ) -> None:
         if layer_batch < 1:
             raise ValueError(f"layer_batch must be at least 1, got {layer_batch}")
         super().__init__(ctx)
         self._layer_batch = layer_batch
         self._enqueue_per_batch = enqueue_per_batch
+        self._dsa_config = dsa_config if dsa_config is not None else DsaConfig()
         self._tls = threading.local()
         # Per-instance layer-wise state, guarded by its own leaf lock.
         self._layerwise_lock = threading.Lock()
         self._model_depths: dict[int, list[int]] = {}
         self._event_pools: dict[int, EventPool] = {}
         self._frames: _FramePublisher | None = _FramePublisher(frames_host, frames_port)
+        self._dsa_fd_server: DsaFdChannelServer | None = None
+        self._dsa_wq_manager: DsaWqManager | None = None
+        if self._dsa_config.enable:
+            socket_path = (
+                dsa_fd_socket_path if dsa_fd_socket_path else dsa_fd_channel_path(0)
+            )
+            self._dsa_fd_server = DsaFdChannelServer(socket_path)
+            self._dsa_wq_manager = (
+                dsa_wq_manager
+                if dsa_wq_manager is not None
+                else DsaWqManager(self._dsa_config.wqs)
+            )
 
     @property
     def layer_batch(self) -> int:
         """Model depths per signalled layer batch."""
         return self._layer_batch
+
+    @property
+    def dsa_enabled(self) -> bool:
+        return self._dsa_config.enable
+
+    @property
+    def dsa_fd_server(self) -> DsaFdChannelServer | None:
+        return self._dsa_fd_server
+
+    @property
+    def dsa_wq_manager(self) -> DsaWqManager | None:
+        return self._dsa_wq_manager
 
     def _create_cache_context(
         self,
@@ -254,6 +308,7 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
             layer_signal=lambda: getattr(self._tls, "signal", None),
             layer_batch=self._layer_batch,
             enqueue_per_batch=self._enqueue_per_batch,
+            dsa_enabled=self._dsa_config.enable,
         )
 
     @request_handler()
@@ -272,10 +327,13 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         """Close the frame channel, then run LMCache's teardown."""
         with self._layerwise_lock:
             frames, self._frames = self._frames, None
+            dsa_fd_server, self._dsa_fd_server = self._dsa_fd_server, None
             self._event_pools.clear()
             self._model_depths.clear()
         if frames is not None:
             frames.close()
+        if dsa_fd_server is not None:
+            dsa_fd_server.close()
         super().close()
 
     @request_handler(HandlerType.BLOCKING, requires_client_affinity=True)
@@ -334,8 +392,37 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
             with self._layerwise_lock:
                 pool = self._event_pools.setdefault(instance_id, new_pool)
         frames = self._frames
+        dsa_fd_server = self._dsa_fd_server
         return protocol.RegisterEventsResponse(
-            self._layer_batch, pool.handles, frames.port if frames else 0
+            self._layer_batch,
+            pool.handles,
+            frames.port if frames else 0,
+            dsa_enabled=self._dsa_config.enable,
+            dsa_fd_socket_path=dsa_fd_server.path if dsa_fd_server is not None else "",
+            gdrdrv_dev=self._dsa_config.gdrdrv_dev,
+        )
+
+    def register_dsa_bar(
+        self, request: protocol.RegisterDsaBarRequest
+    ) -> protocol.RegisterDsaBarResponse:
+        if (
+            not self._dsa_config.enable
+            or self._dsa_fd_server is None
+            or self._dsa_wq_manager is None
+        ):
+            raise RuntimeError("DSA transfer is not enabled on this server")
+        entry = self.get_and_touch_context_entry(request.instance_id)
+        if entry is None:
+            dsa_fail_fast(
+                f"layerwise.register_dsa_bar called for unregistered GPU instance "
+                f"{request.instance_id}"
+            )
+        return server_attach_dsa_bar(
+            cache_context=entry.cache_context,
+            request=request,
+            fd_server=self._dsa_fd_server,
+            wq_manager=self._dsa_wq_manager,
+            dsa_config=self._dsa_config,
         )
 
     def probe_frames(self, instance_id: int) -> None:
@@ -393,7 +480,10 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
             self._tls.signal = None
 
         leaders = signal.leaders
-        uncovered = [i for i, leader in enumerate(leaders) if leader < 0]
+        uncovered: list[int] = []
+        for idx in range(len(leaders)):
+            if leaders[idx] == -1:
+                uncovered.append(idx)
         if uncovered:
             with torch_dev.device(cache_context.device):
                 signal(uncovered)
@@ -425,7 +515,10 @@ class LayerwiseServerModule(DiscoverableModule):
 
     def report_status(self) -> dict[str, Any]:
         """Return the layer batch size."""
-        return {"layer_batch": self._transfer.layer_batch}
+        return {
+            "layer_batch": self._transfer.layer_batch,
+            "dsa_enabled": self._transfer.dsa_enabled,
+        }
 
     def close(self) -> None:
         """Nothing to release; the transfer module owns the state."""
@@ -440,6 +533,11 @@ class LayerwiseServerModule(DiscoverableModule):
     def register_events(self, payload: bytes) -> bytes:
         request = protocol.decode(payload, protocol.InstanceRequest)
         return protocol.encode(self._transfer.register_events(request.instance_id))
+
+    @server_module_handler(protocol.REGISTER_DSA_BAR, requires_client_affinity=True)
+    def register_dsa_bar(self, payload: bytes) -> bytes:
+        request = protocol.decode(payload, protocol.RegisterDsaBarRequest)
+        return protocol.encode(self._transfer.register_dsa_bar(request))
 
     @server_module_handler(protocol.PROBE_FRAMES)
     def probe_frames(self, payload: bytes) -> bytes:
