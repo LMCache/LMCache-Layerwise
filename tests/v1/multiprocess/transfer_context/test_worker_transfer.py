@@ -54,6 +54,8 @@ class _Backend:
         self.waits.append(event)
 
     def query_event(self, event):
+        if isinstance(self.done, set):
+            return event in self.done
         return self.done
 
     def synchronize_event(self, event, device):
@@ -422,5 +424,67 @@ def test_no_debug_state_by_default(backend):
         future = _submit(ctx)
         assert future._stats is None
         assert future._call.arrivals is None
+    finally:
+        ctx.close()
+
+
+def test_is_layers_ready_dsa_frames(backend):
+    client = _Client()
+    ctx = _registered(client)
+    try:
+        future = _submit(ctx)
+        call_id = client.retrieves[0][0].call_id
+        assert future.is_layers_ready([0, 1]) is False
+        assert future.is_layers_ready([]) is True
+
+        client.push_frame(call_id, protocol.DSA_READY_LEADER, [0])
+        _wait_until(lambda: future.is_layers_ready([0]))
+        assert future.is_layers_ready([0, 1]) is False
+
+        client.push_frame(call_id, protocol.DSA_READY_LEADER, [1])
+        _wait_until(lambda: future.is_layers_ready([0, 1]))
+        assert future.query() is False
+    finally:
+        ctx.close()
+
+
+def test_is_layers_ready_cuda_events_and_answer_fallback(backend):
+    client = _Client()
+    ctx = _registered(client)
+    try:
+        backend.done = set()
+        future = _submit(ctx)
+        call_id = client.retrieves[0][0].call_id
+        client.push_frame(call_id, 0, [0, 1])
+        _wait_until(lambda: 0 in future._call.leaders and 1 in future._call.leaders)
+        assert future.is_layers_ready([0, 1]) is False
+
+        backend.done = {"e0"}
+        assert future.is_layers_ready([0, 1]) is True
+        assert future.is_layers_ready([0, 1, 2]) is False
+
+        client.answer(0, protocol.RetrieveResponse(b"done", True, [0, 0, 2, 2]))
+        assert future.is_layers_ready([0, 1, 2]) is False
+        backend.done = {"e0", "e2"}
+        assert future.is_layers_ready([0, 1, 2, 3]) is True
+        assert future.query() is False
+        backend.done = {"e0", "e2", "done"}
+        assert future.query() is True
+    finally:
+        ctx.close()
+
+
+def test_is_layers_ready_rejected_and_missing_event(backend):
+    client = _Client()
+    ctx = _registered(client)
+    try:
+        rejected = _submit(ctx)
+        client.answer(0, protocol.RetrieveResponse(b"", False, []))
+        assert rejected.is_layers_ready([0, 1]) is True
+
+        malformed = _submit(ctx)
+        client.answer(1, protocol.RetrieveResponse(b"done", True, [0, -1, 2, 2]))
+        with pytest.raises(RuntimeError, match="no event for KV cache 1"):
+            malformed.is_layers_ready([0, 1])
     finally:
         ctx.close()

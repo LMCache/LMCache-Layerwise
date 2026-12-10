@@ -3,7 +3,8 @@
 
 # Standard
 from collections.abc import Callable, Sequence
-from typing import cast
+from typing import Any, cast
+import threading
 
 # Third Party
 import torch
@@ -22,6 +23,9 @@ from lmcache.v1.platform.devices.cuda.cache_context import (
 import lmcache.lmcache_native as lmcache_native
 
 # First Party
+from lmcache_layerwise.v1.multiprocess.dsa_transfer import (
+    execute_dsa_object_group_transfer,
+)
 from lmcache_layerwise.v1.multiprocess.layer_major_plan import (
     carve_layer_major_object_group,
     layer_major_placement,
@@ -192,6 +196,7 @@ class GPULayerwiseCacheContext(GPUCacheContext):
         layer_signal: Callable[[], LayerSignal | None],
         layer_batch: int,
         enqueue_per_batch: bool = False,
+        dsa_enabled: bool = False,
     ) -> None:
         if full_sw_kv:
             raise ValueError("Layer-wise transfer does not support blending.")
@@ -204,6 +209,11 @@ class GPULayerwiseCacheContext(GPUCacheContext):
         self._layer_signal = layer_signal
         self._layer_batch = layer_batch
         self._enqueue_per_batch = enqueue_per_batch
+        self._dsa_enabled = dsa_enabled
+        self._dsa_lock = threading.Lock()
+        self._dsa_backend: Any = None
+        self._dsa_closed = False
+        self._pending_producer_event: object | None = None
         self._retrieve_plans: dict[int, LayerwiseRetrievePlan] = {}
         super().__init__(
             kv_caches,
@@ -261,6 +271,88 @@ class GPULayerwiseCacheContext(GPUCacheContext):
             object_group_idx, kernel_group_idx, local_layer_idx
         )
 
+    @property
+    def dsa_enabled(self) -> bool:
+        return self._dsa_enabled
+
+    @property
+    def layer_batch(self) -> int:
+        return self._layer_batch
+
+    @property
+    def dsa_lock(self) -> threading.Lock:
+        return self._dsa_lock
+
+    @property
+    def dsa_backend(self) -> Any:
+        return self._dsa_backend
+
+    @property
+    def dsa_closed(self) -> bool:
+        return self._dsa_closed
+
+    def hold_imported_event(self, event: object) -> int:
+        token = super().hold_imported_event(event)
+        if self._dsa_enabled:
+            self._pending_producer_event = event
+        return token
+
+    def consume_pending_producer_event(self) -> object | None:
+        event = self._pending_producer_event
+        self._pending_producer_event = None
+        return event
+
+    def _teardown_dsa_backend(self, backend: Any) -> None:
+        stop_runtime = getattr(backend, "stop_priority_runtime", None)
+        if stop_runtime is not None:
+            stop_runtime()
+        with self._dsa_lock:
+            to_release = backend.close_resources_locked()
+        if to_release is not None:
+            wq_name, release_wq = to_release
+            release_wq(wq_name)
+
+    def attach_dsa_backend(self, backend: Any) -> None:
+        to_teardown: Any = None
+        with self._dsa_lock:
+            if self._dsa_closed:
+                backend.active = False
+                to_teardown = backend
+            else:
+                previous = self._dsa_backend
+                self._dsa_backend = backend
+                if previous is not None:
+                    previous.active = False
+                    to_teardown = previous
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
+
+    def release_dsa_backend(self) -> None:
+        to_teardown: Any = None
+        with self._dsa_lock:
+            self._pending_producer_event = None
+            backend = self._dsa_backend
+            self._dsa_backend = None
+            if backend is not None:
+                backend.active = False
+                to_teardown = backend
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
+
+    def close(self) -> None:
+        to_teardown: Any = None
+        with self._dsa_lock:
+            self._dsa_closed = True
+            self._pending_producer_event = None
+            backend = self._dsa_backend
+            self._dsa_backend = None
+            if backend is not None:
+                backend.active = False
+                to_teardown = backend
+        if to_teardown is not None:
+            self._teardown_dsa_backend(to_teardown)
+        super().close()
+
     def transfer_object_group(
         self,
         block_ids_gpu: list[torch.Tensor],
@@ -277,13 +369,28 @@ class GPULayerwiseCacheContext(GPUCacheContext):
 
         Stores copy whole objects. Retrieves copy a batch of layers at a time
         and signal each batch; they must run inside a layer-wise retrieve.
-        ``block_ids_host`` only feeds LMCache's direct copy, which moves
-        objects in the token-major layout, so it is unused.
 
         Raises:
             RuntimeError: For a retrieve outside a layer-wise retrieve.
         """
-        del block_ids_host
+        if self._dsa_enabled:
+            signal = (
+                self._layer_signal()
+                if direction == lmcache_native.TransferDirection.H2D
+                else None
+            )
+            handled = execute_dsa_object_group_transfer(
+                self,
+                memory_objs,
+                object_group_id=object_group_id,
+                skip_first_n_tokens=skip_first_n_tokens,
+                direction=direction,
+                block_ids_host=block_ids_host,
+                signal=signal,
+            )
+            if handled:
+                return
+
         if direction != lmcache_native.TransferDirection.H2D:
             transfer_kv_layer_major(
                 self,

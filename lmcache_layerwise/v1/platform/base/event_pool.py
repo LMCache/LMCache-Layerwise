@@ -69,3 +69,7 @@ class EventPool:
     def wait(self, index: int, stream: object) -> None:
         """Make ``stream`` wait for event ``index``'s latest record."""
         self._backend.wait_event(self._events[index], stream)
+
+    def query(self, index: int) -> bool:
+        """Return whether event ``index``'s latest record has completed."""
+        return self._backend.query_event(self._events[index])
