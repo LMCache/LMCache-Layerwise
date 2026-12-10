@@ -41,6 +41,10 @@ from lmcache.v1.platform.base.event_ipc import EventIPCBackend
 # First Party
 from lmcache_layerwise import debug
 from lmcache_layerwise.v1.multiprocess import protocol
+from lmcache_layerwise.v1.multiprocess.dsa_transfer import (
+    WorkerDsaState,
+    worker_export_and_register_dsa_bar,
+)
 from lmcache_layerwise.v1.platform.base.event_pool import EventPool
 
 logger = init_logger(__name__)
@@ -173,7 +177,7 @@ class LayerwiseRetrieveFuture(MessagingFuture[bool]):
         leaders = self._resolve().leaders
         if not leaders:
             return None
-        if not 0 <= layer < len(leaders) or leaders[layer] < 0:
+        if not 0 <= layer < len(leaders) or leaders[layer] == -1:
             raise RuntimeError(
                 f"The layer-wise retrieve has no event for KV cache {layer}."
             )
@@ -210,7 +214,11 @@ class LayerwiseRetrieveFuture(MessagingFuture[bool]):
         """:meth:`wait_for_layer`; returns whether the stream was made to
         wait."""
         leader = self._leader_of(layer)
-        if leader is None or leader == self._last_waited:
+        if (
+            leader is None
+            or leader == protocol.DSA_READY_LEADER
+            or leader == self._last_waited
+        ):
             return False
         self._pool.wait(leader, torch_dev.current_stream())
         self._last_waited = leader
@@ -310,10 +318,20 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
         self._calls_lock = threading.Lock()
         # Set to stop the current frame reader.
         self._frames_stop: threading.Event | None = None
+        self._dsa_state: WorkerDsaState | None = None
 
     def _server_module_call(self, method: str, message: Any, timeout: float) -> bytes:
         request = ServerModuleCallRequest(method, protocol.encode(message))
         response = self._req_client.server_module_call(request).result(timeout)
+        if not response.success:
+            raise RuntimeError(f"{method} failed: {response.error}")
+        return response.payload
+
+    def _server_module_affinity_call(
+        self, method: str, message: Any, timeout: float
+    ) -> bytes:
+        request = ServerModuleCallRequest(method, protocol.encode(message))
+        response = self._req_client.server_module_affinity_call(request).result(timeout)
         if not response.success:
             raise RuntimeError(f"{method} failed: {response.error}")
         return response.payload
@@ -374,6 +392,18 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
             self._event_backend, self._device, events.handles
         )
         self._open_frames(events.frames_port, mq_timeout)
+        if events.dsa_enabled:
+            if self._dsa_state is not None:
+                self._dsa_state.close()
+                self._dsa_state = None
+            self._dsa_state = worker_export_and_register_dsa_bar(
+                kv_caches=kv_caches,
+                instance_id=self._instance_id,
+                gdrdrv_dev=events.gdrdrv_dev,
+                fd_socket_path=events.dsa_fd_socket_path,
+                mq_timeout=mq_timeout,
+                affinity_call=self._server_module_affinity_call,
+            )
 
     def _open_frames(self, port: int, timeout: float) -> None:
         """Subscribe to the instance's frames, then probe the channel until
@@ -492,4 +522,7 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
     def close(self) -> None:
         """Stop the frame reader, then close as LMCache does."""
         self._close_frames()
+        dsa_state, self._dsa_state = self._dsa_state, None
+        if dsa_state is not None:
+            dsa_state.close()
         super().close()
