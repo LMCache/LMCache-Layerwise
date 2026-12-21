@@ -243,8 +243,9 @@ handler itself is LMCache's, reached through `transfer_object_group`.
 With LMCache's `accel_kv_compress` serde and `"pipelined_load": true`, a
 prefetch completes before its objects are decompressed, and each object
 carries a `FillTracker` from `lmcache.v1.distributed.pending_fill`.
-`GPULayerwiseCacheContext` sets `reads_filling_objects`, so the retrieve
-gets such objects without waiting. `transfer_kv_layerwise` then:
+`retrieve_layerwise` reads under `pending_fill.deferred_fill_waits()`, so
+it gets such objects without waiting; an unfull chunk's read still waits.
+`transfer_kv_layerwise` then:
 
 1. Collects the objects' trackers. If there are any, it enqueues per batch,
    as with `enqueue_per_batch`, whatever the configuration.

@@ -30,6 +30,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.utils import EngineType
 from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.distributed import pending_fill
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
@@ -398,13 +399,15 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         try:
             # LMCache's retrieve answers with a Deferred; wait for it so the
             # uncovered layers below are signalled after its device work.
-            response = super().retrieve(
-                request.key,
-                instance_id,
-                request.gpu_block_ids,
-                request.event_ipc_handle,
-                request.skip_first_n_tokens,
-            )
+            # transfer_kv_layerwise waits for each layer batch's bytes itself.
+            with pending_fill.deferred_fill_waits():
+                response = super().retrieve(
+                    request.key,
+                    instance_id,
+                    request.gpu_block_ids,
+                    request.event_ipc_handle,
+                    request.skip_first_n_tokens,
+                )
             handle, succeeded = response.result()
         finally:
             self._tls.signal = None
@@ -415,6 +418,11 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
             with torch_dev.device(cache_context.device):
                 signal(uncovered)
         return protocol.RetrieveResponse(handle, succeeded, leaders)
+
+    def _retrieve_unfull_chunk_objects(self, *args: Any, **kwargs: Any) -> int:
+        # transfer_unfull_chunk copies without waiting for pending fills.
+        with pending_fill.deferred_fill_waits(False):
+            return super()._retrieve_unfull_chunk_objects(*args, **kwargs)
 
 
 class LayerwiseServerModule(DiscoverableModule):

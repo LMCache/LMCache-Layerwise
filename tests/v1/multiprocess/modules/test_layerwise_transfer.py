@@ -31,6 +31,7 @@ from lmcache.v1.multiprocess.ext_server_module import (
     ServerModuleCallRequest,
 )
 from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed import pending_fill
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.multiprocess.modules import layerwise_transfer
 from lmcache_layerwise.v1.multiprocess.modules.layerwise_transfer import (
@@ -96,7 +97,9 @@ def module(monkeypatch):
 def _register(module, backend=None):
     backend = backend or _Backend()
     cache_context = SimpleNamespace(
-        stream="stream", device=torch.device("cpu"), num_layers=_NUM_LAYERS
+        stream="stream",
+        device=torch.device("cpu"),
+        num_layers=_NUM_LAYERS,
     )
     module._cache_contexts[_INSTANCE] = SimpleNamespace(
         cache_context=cache_context, event_backend=backend, last_seen=0.0
@@ -235,6 +238,31 @@ def test_retrieve_signals_each_batch_then_every_uncovered_layer(module, monkeypa
             protocol.Frame(3, 1, [1, 3]),
         ]
     assert backend.records == [(0, "stream"), (1, "stream")]
+
+
+def test_retrieve_defers_fill_waits_except_for_the_unfull_chunk(module, monkeypatch):
+    _register(module)
+    module.register_events(_INSTANCE)
+    router = _router(module)
+    seen = []
+
+    def retrieve(self, key, instance_id, gpu_block_ids, event, skip):
+        seen.append(pending_fill.fill_waits_deferred())
+        seen.append(self._retrieve_unfull_chunk_objects())
+        return Deferred.completed((b"", False))
+
+    monkeypatch.setattr(LMCacheDrivenTransferModule, "retrieve", retrieve)
+    monkeypatch.setattr(
+        LMCacheDrivenTransferModule,
+        "_retrieve_unfull_chunk_objects",
+        lambda self: pending_fill.fill_waits_deferred(),
+    )
+
+    reply = router.server_module_affinity_call(_retrieve_request(call_id=1))
+
+    assert reply.success
+    assert seen == [True, False]
+    assert not pending_fill.fill_waits_deferred()
 
 
 def test_batches_the_native_call_recorded_are_not_recorded_again(module, monkeypatch):
