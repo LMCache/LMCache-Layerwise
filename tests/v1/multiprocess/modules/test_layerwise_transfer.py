@@ -18,7 +18,7 @@ import torch
 import zmq
 
 # First Party
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     iter_server_module_handlers,
@@ -26,10 +26,10 @@ from lmcache.v1.multiprocess.ext_server_module import (
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
-from lmcache.v1.multiprocess.protocols.server_module import (
+from lmcache.v1.multiprocess.ext_server_module import (
     ServerModuleCallRequest,
 )
-from lmcache.v1.multiprocess.token_codec import pack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.multiprocess.modules import layerwise_transfer
 from lmcache_layerwise.v1.multiprocess.modules.layerwise_transfer import (

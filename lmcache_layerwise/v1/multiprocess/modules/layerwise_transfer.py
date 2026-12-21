@@ -26,10 +26,11 @@ import zmq
 
 # First Party
 from lmcache import torch_dev
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.utils import LayoutHints
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey, KVCache
+from lmcache.v1.common.kv_format.types import LayoutHints
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -257,10 +258,22 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         )
 
     @request_handler()
-    def unregister_kv_cache(self, instance_id: int) -> None:
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
         """Unregister as LMCache does, then drop the layer-wise state."""
-        super().unregister_kv_cache(instance_id)
-        self.drop_instance_state(instance_id)
+        if instance_id is not None:
+            ids = [instance_id]
+        else:
+            with self._lock:
+                ids = [
+                    iid
+                    for iid, entry in self._cache_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+        super().unregister_kv_cache(instance_id, worker_set_id)
+        for iid in ids:
+            self.drop_instance_state(iid)
 
     def drop_instance_state(self, instance_id: int) -> None:
         """Drop a gone instance's depths and events."""

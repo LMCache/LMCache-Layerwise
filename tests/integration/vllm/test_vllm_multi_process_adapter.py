@@ -9,7 +9,7 @@ import pytest
 from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPWorkerAdapter,
 )
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache_layerwise import debug
 from lmcache_layerwise.integration.vllm import vllm_multi_process_adapter as mod

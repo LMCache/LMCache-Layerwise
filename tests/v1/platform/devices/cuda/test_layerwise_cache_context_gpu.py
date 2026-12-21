@@ -27,7 +27,7 @@ if importlib.util.find_spec("lmcache_layerwise._C") is None:
 
 # First Party
 from lmcache.v1.distributed import pending_fill  # noqa: E402
-from lmcache.v1.memory_allocators.lazy_memory_allocator import (  # noqa: E402
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )
 from lmcache.v1.memory_management import MemoryObj  # noqa: E402

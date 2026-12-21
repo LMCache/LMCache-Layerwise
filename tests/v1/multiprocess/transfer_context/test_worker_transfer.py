@@ -12,13 +12,13 @@ import zmq
 
 # First Party
 from lmcache.v1.client import worker_transfer as core
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
-from lmcache.v1.multiprocess.futures import MessagingFuture
-from lmcache.v1.multiprocess.protocols.server_module import (
+from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.multiprocess.ext_server_module import (
     ServerModuleCallResponse,
 )
-from lmcache.v1.multiprocess.token_codec import pack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache_layerwise import debug
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.multiprocess.transfer_context import worker_transfer

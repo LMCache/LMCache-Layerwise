@@ -10,10 +10,10 @@ import torch
 
 # First Party
 from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.utils import LayoutHints
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.kv_format.types import LayoutHints
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.custom_types import KVCache
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 from lmcache.v1.platform.devices.cuda.cache_context import (
     GPUCacheContext,

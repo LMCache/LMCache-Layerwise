@@ -13,7 +13,8 @@ license = "Apache-2.0"
 requires-python = ">=3.10"
 # Needs an lmcache that ships the native extension API (lmcache.get_include()
 # and the lmcache.cuda_ops._ext_api capsule).
-dependencies = ["lmcache"]
+# pyzmq: the frame channel (ZMQ PUB/SUB) is the plugin's own.
+dependencies = ["lmcache", "pyzmq>=25"]
 
 [tool.setuptools.packages.find]
 include = ["lmcache_layerwise*"]

@@ -52,7 +52,7 @@ by layer runs LMCache's built-in transfer instead of the plugin.
 |    layerwise.set_model_depths / register_events / probe_frames             |
 |    layerwise.retrieve  (client-affinity thread)                            |
 +-------------+--------------------------------------------+-----------------+
-              | request transport                          | ZMQ PUB/SUB
+              | request transport (gRPC)                   | ZMQ PUB/SUB
               | (server_module_call,                       | one Frame per
               |  server_module_affinity_call)              | layer batch
 +-------------+--------------------------------------------+-----------------+
@@ -77,13 +77,13 @@ The plugin changes no LMCache behavior; it plugs into these extension points:
 | `LMCacheDrivenTransferModule._create_cache_context` | `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.py` | Returns a `GPULayerwiseCacheContext` |
 | `BaseCacheContext.transfer_object_group` | `lmcache/v1/platform/base/cache_context.py` | Every store and retrieve copy goes through it; the plugin overrides both directions |
 | `GPUCacheContext._make_temp_buffer` | `lmcache/v1/platform/devices/cuda/cache_context.py` | Builds the layer-major staging buffer |
-| `server_module_affinity_call`, `@server_module_handler(..., requires_client_affinity=True)` | `lmcache/v1/multiprocess/transport/base.py`, `ext_server_module.py` | `layerwise.retrieve` runs on the client's affinity thread, like LMCache's own retrieve |
+| `server_module_affinity_call`, `@server_module_handler(..., requires_client_affinity=True)` | `lmcache/v1/transport/request_client.py`, `lmcache/v1/multiprocess/ext_server_module.py` | `layerwise.retrieve` runs on the client's affinity thread, like LMCache's own retrieve |
 | `LMCacheMPConnector.create_lmcache_mp_worker_adapter`, `LMCacheMPWorkerAdapter._create_transfer_context` | `lmcache/integration/vllm/` | The connector and adapter subclasses |
 | Native extension API: `lmcache.get_include()`, `lmcache.cuda_ops._ext_api` | `csrc/cuda/lmcache_ext_api.h`, `csrc/cuda/mp_mem_kernels_detail.cuh` | `_C` instantiates LMCache's transfer kernel with its own policies and runs plans through LMCache's executor |
 
 `server_module_affinity_call` is a regular `RequestClient` RPC, so the
-layer-wise retrieve works on any request transport. Frames travel on a
-separate ZMQ channel (section 8).
+layer-wise retrieve works on LMCache's request transport (gRPC; `tcp://`
+URLs map to it). Frames travel on a separate ZMQ channel (section 8).
 
 ---
 
@@ -367,8 +367,8 @@ after releasing the retrieve's locks.
 ## 8. Frame Channel
 
 Frames do not use the request transport. That keeps every RPC one request,
-one answer, so LMCache's transports need no multi-frame support and the
-plugin works on any of them.
+one answer, so LMCache's gRPC request transport needs no streaming RPC for
+the plugin, and frames avoid a per-frame gRPC round trip.
 
 - **Server:** `_FramePublisher`, a ZMQ PUB socket bound on the server's
   `--host` at `frames_port` (0 picks a free port). One topic per instance
@@ -376,7 +376,7 @@ plugin works on any of them.
   non-blocking from the retrieve's own thread; PUB drops what a slow or absent
   subscriber cannot take (past 1000 queued).
 - **Worker:** a SUB socket connected to the host of the request server URL
-  (loopback for `ipc://`) and a daemon reader thread that hands each frame to
+  (loopback for URLs without a host, such as `grpc+unix://`) and a daemon reader thread that hands each frame to
   its `_Call` by `call_id`. Calls are held weakly, so frames for retrieves no
   longer awaited are dropped.
 - **Handshake:** a SUB subscription takes effect asynchronously. At

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 from lmcache.v1.platform.devices.cuda.cache_context import _TempGPUBuffer
 from lmcache_layerwise.v1.multiprocess.layer_major_plan import layer_major_placement
