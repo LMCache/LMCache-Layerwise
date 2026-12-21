@@ -23,6 +23,7 @@ from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     iter_server_module_handlers,
 )
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -129,7 +130,7 @@ def _stub_base_retrieve(monkeypatch, batches, result=(b"done", True)):
         events = [signal.event(layers) for layers in batches]
         for layers, handle in zip(batches, events, strict=True):
             signal(layers, recorded=handle != 0)
-        return result
+        return Deferred.completed(result)
 
     monkeypatch.setattr(LMCacheDrivenTransferModule, "retrieve", retrieve)
 
@@ -291,7 +292,7 @@ def test_depths_reach_the_cache_context(module, monkeypatch):
     built = {}
 
     def context(*args, **kwargs):
-        built.update(kwargs)
+        built.update(kwargs, chunk_size=args[1])
         return SimpleNamespace()
 
     monkeypatch.setattr(layerwise_transfer, "GPULayerwiseCacheContext", context)
@@ -314,8 +315,10 @@ def test_depths_reach_the_cache_context(module, monkeypatch):
         engine_type=None,
         layout_hints=None,
         engine_group_infos=(),
+        chunk_size=32,
     )
 
+    assert built["chunk_size"] == 32
     assert built["model_depths"] == [0, 0, 1, 1]
     assert built["layer_batch"] == 2
     assert built["layer_signal"]() is None

@@ -329,6 +329,7 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register as LMCache does, then set up the layer-wise state.
 
@@ -358,6 +359,7 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
             engine_group_infos,
             engine_type,
             lmcache_chunk_tokens,
+            engine_id,
         )
         if self._is_closed():
             return

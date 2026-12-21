@@ -240,12 +240,13 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         engine_type: EngineType,
         layout_hints: LayoutHints | None,
         engine_group_infos: Sequence[EngineGroupInfo],
+        chunk_size: int,
     ) -> BaseCacheContext:
         with self._layerwise_lock:
             model_depths = self._model_depths.get(instance_id)
         return GPULayerwiseCacheContext(
             kv_caches,
-            self._ctx.chunk_size,
+            chunk_size,
             layout_hints,
             engine_group_infos,
             engine_type,
@@ -395,13 +396,16 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         )
         self._tls.signal = signal
         try:
-            handle, succeeded = super().retrieve(
+            # LMCache's retrieve answers with a Deferred; wait for it so the
+            # uncovered layers below are signalled after its device work.
+            response = super().retrieve(
                 request.key,
                 instance_id,
                 request.gpu_block_ids,
                 request.event_ipc_handle,
                 request.skip_first_n_tokens,
             )
+            handle, succeeded = response.result()
         finally:
             self._tls.signal = None
 
