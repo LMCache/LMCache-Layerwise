@@ -78,7 +78,7 @@ def _key():
 
 @pytest.fixture
 def module(monkeypatch):
-    def init(self, ctx):
+    def init(self, ctx, fd_socket_path=""):
         self._ctx = ctx
         self._cache_contexts = {}
         self._lock = threading.Lock()

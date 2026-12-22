@@ -44,6 +44,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.fd_channel import fd_channel_path
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.platform.base.event_pool import EventPool
 from lmcache_layerwise.v1.platform.devices.cuda.cache_context import (
@@ -200,13 +201,18 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
                 "lmcache_driven or auto"
             )
         config = build_ctx.config_for(cls)
-        return cls(
+        module = cls(
             build_ctx.engine_context,
             layer_batch=_batch_layers(config),
             enqueue_per_batch=_enqueue_per_batch(config),
             frames_host=build_ctx.mp_config.host,
             frames_port=_frames_port(config),
+            fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
+        # As LMCacheDrivenTransferModule.create: heartbeats probe this target.
+        module._liveness_targets = build_ctx.liveness_targets
+        build_ctx.registration_targets["register_kv_cache"] = module
+        return module
 
     def __init__(
         self,
@@ -215,10 +221,11 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         enqueue_per_batch: bool = False,
         frames_host: str = "localhost",
         frames_port: int = 0,
+        fd_socket_path: str = "",
     ) -> None:
         if layer_batch < 1:
             raise ValueError(f"layer_batch must be at least 1, got {layer_batch}")
-        super().__init__(ctx)
+        super().__init__(ctx, fd_socket_path=fd_socket_path)
         self._layer_batch = layer_batch
         self._enqueue_per_batch = enqueue_per_batch
         self._tls = threading.local()
