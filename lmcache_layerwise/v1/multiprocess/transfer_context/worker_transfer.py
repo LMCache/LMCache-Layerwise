@@ -21,21 +21,21 @@ import zmq
 
 # First Party
 from lmcache import torch_dev
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.utils import EngineType
 from lmcache.v1.client.worker_transfer import (
     IPCEvent,
     LMCacheDrivenTransferContext,
 )
-from lmcache.v1.gpu_connector.utils import LayoutHints
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
-from lmcache.v1.multiprocess.futures import MessagingFuture
+from lmcache.v1.common.kv_format.types import LayoutHints
+from lmcache.v1.common.errors import LMCacheTimeoutError
+from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-from lmcache.v1.multiprocess.protocols.server_module import (
+from lmcache.v1.multiprocess.ext_server_module import (
     ServerModuleCallRequest,
     ServerModuleCallResponse,
 )
-from lmcache.v1.multiprocess.transport.base import RequestClient
+from lmcache.v1.transport.request_client import RequestClient
 from lmcache.v1.platform.base.event_ipc import EventIPCBackend
 
 # First Party
@@ -329,6 +329,7 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register as LMCache does, then set up the layer-wise state.
 
@@ -358,6 +359,7 @@ class LayerwiseTransferContext(LMCacheDrivenTransferContext):
             engine_group_infos,
             engine_type,
             lmcache_chunk_tokens,
+            engine_id,
         )
         if self._is_closed():
             return

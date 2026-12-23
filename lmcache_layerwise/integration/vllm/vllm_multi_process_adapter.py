@@ -17,9 +17,9 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LoadStoreOp,
     _IpcEvent,
 )
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.client.worker_transfer import TransferContext
-from lmcache.v1.mp_observability.errors import LMCacheTimeoutError
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 
 # First Party
@@ -94,7 +94,7 @@ def _log_kv_cache_layout(kv_caches: dict, depths: list[int]) -> None:
 
 def server_host(server_url: str) -> str:
     """The host a request server URL reaches, which also serves the frame
-    channel; loopback for URLs without one, such as ``ipc://``."""
+    channel; loopback for URLs without one, such as ``grpc+unix://``."""
     scheme, sep, target = server_url.strip().partition("://")
     if not sep:
         scheme, target = "tcp", scheme

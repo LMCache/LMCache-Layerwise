@@ -19,22 +19,22 @@ import torch
 
 # First Party
 from lmcache import device_ops
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed import pending_fill
 from lmcache.v1.gpu_connector.gpu_ops import build_staging_copies
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import (
     get_event_bus,
     is_observability_enabled,
 )
-from lmcache.v1.multiprocess.object_group_transfer import (
-    batched_iteration_with_skip,
-    recalculate_blocks_to_skip,
-)
+from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
+from lmcache.v1.multiprocess.object_group_transfer import batched_iteration_with_skip
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.platform.ops_types import StagingCopy
+from lmcache.v1.common.ops_types import StagingCopy
 import lmcache.lmcache_native as lmcache_native
 
 # First Party

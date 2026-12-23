@@ -119,8 +119,9 @@ on its first retrieve.
 | `layerwise.probe_frames` | `server_module_call` | Publishes a probe frame; the worker repeats it at registration until one arrives. |
 | `layerwise.retrieve` | `server_module_affinity_call` | The retrieve; the answer also carries each KV cache's event index. |
 
-While a retrieve runs, the server publishes one frame per layer batch (call
-id, event index, KV caches) from the retrieve's own thread, on a ZMQ PUB socket
+The calls above go over LMCache's gRPC request transport. While a retrieve
+runs, the server publishes one frame per layer batch (call id, event index,
+KV caches) from the retrieve's own thread, on the plugin's own ZMQ PUB socket
 bound to `frames_port` of the server's `--host`, with one topic per worker
 instance. The worker subscribes at the host of its request server URL, so the
 frame port must be reachable wherever the request port is. Registration

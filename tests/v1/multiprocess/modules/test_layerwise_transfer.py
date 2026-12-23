@@ -18,18 +18,20 @@ import torch
 import zmq
 
 # First Party
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     iter_server_module_handlers,
 )
+from lmcache.v1.multiprocess.deferred import Deferred
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
-from lmcache.v1.multiprocess.protocols.server_module import (
+from lmcache.v1.multiprocess.ext_server_module import (
     ServerModuleCallRequest,
 )
-from lmcache.v1.multiprocess.token_codec import pack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.distributed import pending_fill
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.multiprocess.modules import layerwise_transfer
 from lmcache_layerwise.v1.multiprocess.modules.layerwise_transfer import (
@@ -76,7 +78,7 @@ def _key():
 
 @pytest.fixture
 def module(monkeypatch):
-    def init(self, ctx):
+    def init(self, ctx, fd_socket_path=""):
         self._ctx = ctx
         self._cache_contexts = {}
         self._lock = threading.Lock()
@@ -95,7 +97,9 @@ def module(monkeypatch):
 def _register(module, backend=None):
     backend = backend or _Backend()
     cache_context = SimpleNamespace(
-        stream="stream", device=torch.device("cpu"), num_layers=_NUM_LAYERS
+        stream="stream",
+        device=torch.device("cpu"),
+        num_layers=_NUM_LAYERS,
     )
     module._cache_contexts[_INSTANCE] = SimpleNamespace(
         cache_context=cache_context, event_backend=backend, last_seen=0.0
@@ -129,7 +133,7 @@ def _stub_base_retrieve(monkeypatch, batches, result=(b"done", True)):
         events = [signal.event(layers) for layers in batches]
         for layers, handle in zip(batches, events, strict=True):
             signal(layers, recorded=handle != 0)
-        return result
+        return Deferred.completed(result)
 
     monkeypatch.setattr(LMCacheDrivenTransferModule, "retrieve", retrieve)
 
@@ -236,6 +240,31 @@ def test_retrieve_signals_each_batch_then_every_uncovered_layer(module, monkeypa
     assert backend.records == [(0, "stream"), (1, "stream")]
 
 
+def test_retrieve_defers_fill_waits_except_for_the_unfull_chunk(module, monkeypatch):
+    _register(module)
+    module.register_events(_INSTANCE)
+    router = _router(module)
+    seen = []
+
+    def retrieve(self, key, instance_id, gpu_block_ids, event, skip):
+        seen.append(pending_fill.fill_waits_deferred())
+        seen.append(self._retrieve_unfull_chunk_objects())
+        return Deferred.completed((b"", False))
+
+    monkeypatch.setattr(LMCacheDrivenTransferModule, "retrieve", retrieve)
+    monkeypatch.setattr(
+        LMCacheDrivenTransferModule,
+        "_retrieve_unfull_chunk_objects",
+        lambda self: pending_fill.fill_waits_deferred(),
+    )
+
+    reply = router.server_module_affinity_call(_retrieve_request(call_id=1))
+
+    assert reply.success
+    assert seen == [True, False]
+    assert not pending_fill.fill_waits_deferred()
+
+
 def test_batches_the_native_call_recorded_are_not_recorded_again(module, monkeypatch):
     backend = _register(module, _NativeBackend())
     module.register_events(_INSTANCE)
@@ -291,7 +320,7 @@ def test_depths_reach_the_cache_context(module, monkeypatch):
     built = {}
 
     def context(*args, **kwargs):
-        built.update(kwargs)
+        built.update(kwargs, chunk_size=args[1])
         return SimpleNamespace()
 
     monkeypatch.setattr(layerwise_transfer, "GPULayerwiseCacheContext", context)
@@ -314,8 +343,10 @@ def test_depths_reach_the_cache_context(module, monkeypatch):
         engine_type=None,
         layout_hints=None,
         engine_group_infos=(),
+        chunk_size=32,
     )
 
+    assert built["chunk_size"] == 32
     assert built["model_depths"] == [0, 0, 1, 1]
     assert built["layer_batch"] == 2
     assert built["layer_signal"]() is None

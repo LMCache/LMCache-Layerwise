@@ -20,7 +20,7 @@ from typing import TypeVar
 import msgspec
 
 # First Party
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 
 SET_MODEL_DEPTHS = "layerwise.set_model_depths"
 REGISTER_EVENTS = "layerwise.register_events"

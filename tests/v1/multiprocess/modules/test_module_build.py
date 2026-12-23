@@ -9,6 +9,7 @@ import json
 import pytest
 
 # First Party
+from lmcache.v1.platform.fd_channel import fd_channel_path
 from lmcache.v1.multiprocess.engine_module import (
     ModuleBuildContext,
     discover_modules,
@@ -70,7 +71,7 @@ def _build_ctx(config, engine_context=None, mode="lmcache_driven"):
     return ModuleBuildContext(
         engine_context,  # type: ignore[arg-type]
         SimpleNamespace(  # type: ignore[arg-type]
-            host="0.0.0.0", enable=[], supported_transfer_mode=mode
+            host="0.0.0.0", port=5555, enable=[], supported_transfer_mode=mode
         ),
         object(),  # type: ignore[arg-type]
         module_configs={
@@ -84,7 +85,9 @@ def _build_ctx(config, engine_context=None, mode="lmcache_driven"):
 def base_init(monkeypatch):
     seen = []
     monkeypatch.setattr(
-        LMCacheDrivenTransferModule, "__init__", lambda self, ctx: seen.append(ctx)
+        LMCacheDrivenTransferModule,
+        "__init__",
+        lambda self, ctx, fd_socket_path="": seen.append((ctx, fd_socket_path)),
     )
     return seen
 
@@ -92,9 +95,13 @@ def base_init(monkeypatch):
 def test_transfer_module_builds_on_the_server_context(base_init):
     engine_context = object()
 
-    module = LayerwiseTransferModule.create(_build_ctx({}, engine_context))
+    build_ctx = _build_ctx({}, engine_context)
+    module = LayerwiseTransferModule.create(build_ctx)
 
-    assert base_init == [engine_context]
+    assert base_init == [(engine_context, fd_channel_path(5555))]
+    # Worker heartbeats probe "register_kv_cache"; without it they re-register.
+    assert build_ctx.registration_targets == {"register_kv_cache": module}
+    assert module._liveness_targets is build_ctx.liveness_targets
     assert module.layer_batch == 4
     assert module._enqueue_per_batch is False
     assert module._frames.port > 0

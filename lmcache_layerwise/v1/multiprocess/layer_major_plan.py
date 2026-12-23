@@ -27,8 +27,8 @@ import torch
 
 # First Party
 from lmcache import device_ops
-from lmcache.logging import init_logger
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 

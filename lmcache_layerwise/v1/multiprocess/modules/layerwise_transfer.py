@@ -26,10 +26,12 @@ import zmq
 
 # First Party
 from lmcache import torch_dev
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.utils import LayoutHints
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey, KVCache
+from lmcache.v1.common.kv_format.types import LayoutHints
+from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.distributed import pending_fill
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -42,6 +44,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.fd_channel import fd_channel_path
 from lmcache_layerwise.v1.multiprocess import protocol
 from lmcache_layerwise.v1.platform.base.event_pool import EventPool
 from lmcache_layerwise.v1.platform.devices.cuda.cache_context import (
@@ -198,13 +201,18 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
                 "lmcache_driven or auto"
             )
         config = build_ctx.config_for(cls)
-        return cls(
+        module = cls(
             build_ctx.engine_context,
             layer_batch=_batch_layers(config),
             enqueue_per_batch=_enqueue_per_batch(config),
             frames_host=build_ctx.mp_config.host,
             frames_port=_frames_port(config),
+            fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
+        # As LMCacheDrivenTransferModule.create: heartbeats probe this target.
+        module._liveness_targets = build_ctx.liveness_targets
+        build_ctx.registration_targets["register_kv_cache"] = module
+        return module
 
     def __init__(
         self,
@@ -213,10 +221,11 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         enqueue_per_batch: bool = False,
         frames_host: str = "localhost",
         frames_port: int = 0,
+        fd_socket_path: str = "",
     ) -> None:
         if layer_batch < 1:
             raise ValueError(f"layer_batch must be at least 1, got {layer_batch}")
-        super().__init__(ctx)
+        super().__init__(ctx, fd_socket_path=fd_socket_path)
         self._layer_batch = layer_batch
         self._enqueue_per_batch = enqueue_per_batch
         self._tls = threading.local()
@@ -239,12 +248,13 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         engine_type: EngineType,
         layout_hints: LayoutHints | None,
         engine_group_infos: Sequence[EngineGroupInfo],
+        chunk_size: int,
     ) -> BaseCacheContext:
         with self._layerwise_lock:
             model_depths = self._model_depths.get(instance_id)
         return GPULayerwiseCacheContext(
             kv_caches,
-            self._ctx.chunk_size,
+            chunk_size,
             layout_hints,
             engine_group_infos,
             engine_type,
@@ -257,10 +267,22 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         )
 
     @request_handler()
-    def unregister_kv_cache(self, instance_id: int) -> None:
+    def unregister_kv_cache(
+        self, instance_id: int | None = None, worker_set_id: str | None = None
+    ) -> None:
         """Unregister as LMCache does, then drop the layer-wise state."""
-        super().unregister_kv_cache(instance_id)
-        self.drop_instance_state(instance_id)
+        if instance_id is not None:
+            ids = [instance_id]
+        else:
+            with self._lock:
+                ids = [
+                    iid
+                    for iid, entry in self._cache_contexts.items()
+                    if entry.worker_set_id == worker_set_id
+                ]
+        super().unregister_kv_cache(instance_id, worker_set_id)
+        for iid in ids:
+            self.drop_instance_state(iid)
 
     def drop_instance_state(self, instance_id: int) -> None:
         """Drop a gone instance's depths and events."""
@@ -382,13 +404,18 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
         )
         self._tls.signal = signal
         try:
-            handle, succeeded = super().retrieve(
-                request.key,
-                instance_id,
-                request.gpu_block_ids,
-                request.event_ipc_handle,
-                request.skip_first_n_tokens,
-            )
+            # LMCache's retrieve answers with a Deferred; wait for it so the
+            # uncovered layers below are signalled after its device work.
+            # transfer_kv_layerwise waits for each layer batch's bytes itself.
+            with pending_fill.deferred_fill_waits():
+                response = super().retrieve(
+                    request.key,
+                    instance_id,
+                    request.gpu_block_ids,
+                    request.event_ipc_handle,
+                    request.skip_first_n_tokens,
+                )
+            handle, succeeded = response.result()
         finally:
             self._tls.signal = None
 
@@ -398,6 +425,11 @@ class LayerwiseTransferModule(LMCacheDrivenTransferModule):
             with torch_dev.device(cache_context.device):
                 signal(uncovered)
         return protocol.RetrieveResponse(handle, succeeded, leaders)
+
+    def _retrieve_unfull_chunk_objects(self, *args: Any, **kwargs: Any) -> int:
+        # transfer_unfull_chunk copies without waiting for pending fills.
+        with pending_fill.deferred_fill_waits(False):
+            return super()._retrieve_unfull_chunk_objects(*args, **kwargs)
 
 
 class LayerwiseServerModule(DiscoverableModule):
